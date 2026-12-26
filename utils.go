@@ -3,7 +3,6 @@ package mysubaru
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"net/mail"
@@ -42,20 +41,6 @@ func isJSONStringOrNull(raw json.RawMessage) bool {
 	}
 }
 
-// errHTMLResponse creates a standard error for when API returns HTML instead of JSON.
-func errHTMLResponse(request string) error {
-	return errors.New("API returned HTML error page instead of JSON for " + request + " - session may be invalid or API may have changed")
-}
-
-// getResponsePreview returns first n characters of response for logging, safely handling short responses.
-func getResponsePreview(body []byte, maxLen int) string {
-	s := string(body)
-	if len(s) < maxLen {
-		return s
-	}
-	return s[:maxLen]
-}
-
 // timestamp is a function
 func timestamp() string {
 	return strconv.FormatInt(time.Now().UnixNano()/1000000, 10)
@@ -75,8 +60,8 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // urlToGen .
 func urlToGen(url string, gen string) string {
 	var re = regexp.MustCompile(`api_gen`)
-	// dirty trick for current G3
-	if gen == "g3" {
+	// G3 and G4 vehicles use the G2 endpoints.
+	if gen == FEATURE_G3_TELEMATICS || gen == FEATURE_G4_TELEMATICS {
 		gen = "g2"
 	}
 	url = re.ReplaceAllString(url, gen)

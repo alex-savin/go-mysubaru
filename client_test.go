@@ -34,14 +34,11 @@ func TestClientStateConcurrentAccess(t *testing.T) {
 	wg.Wait()
 }
 
-func TestAPIVersionBump(t *testing.T) {
+func TestApplyAPIVersion(t *testing.T) {
 	c := &Client{}
 	v := "/g2v33"
 	c.apiVer.Store(&v)
 
-	if got := c.getAPIVersion(); got != "/g2v33" {
-		t.Fatalf("getAPIVersion = %q, want /g2v33", got)
-	}
 	// Versioned path keeps the current version; non-versioned path is untouched.
 	if got := c.applyAPIVersion("/g2v33/service/x.json"); got != "/g2v33/service/x.json" {
 		t.Errorf("applyAPIVersion = %q, want /g2v33/service/x.json", got)
@@ -50,27 +47,14 @@ func TestAPIVersionBump(t *testing.T) {
 		t.Errorf("applyAPIVersion rewrote a non-versioned path: %q", got)
 	}
 
-	// One bump: /g2v33 -> /g2v34, and stale prefixes get rewritten to current.
-	if !c.bumpAPIVersion() {
-		t.Fatal("first bump should succeed")
+	next, ok := nextAPIVersion(v, 1)
+	if !ok || next != "/g2v34" {
+		t.Fatalf("nextAPIVersion = %q, %v, want /g2v34", next, ok)
 	}
-	if got := c.getAPIVersion(); got != "/g2v34" {
-		t.Fatalf("after bump getAPIVersion = %q, want /g2v34", got)
-	}
+	// Stale prefixes get rewritten to the current version.
+	c.apiVer.Store(&next)
 	if got := c.applyAPIVersion("/g2v33/service/x.json"); got != "/g2v34/service/x.json" {
-		t.Errorf("applyAPIVersion after bump = %q, want /g2v34/service/x.json", got)
-	}
-
-	// Bumping stops at the retry limit (apiVersionRetryLimit total).
-	bumps := 1
-	for c.bumpAPIVersion() {
-		bumps++
-		if bumps > apiVersionRetryLimit+5 {
-			t.Fatal("bumpAPIVersion never returned false; missing retry cap")
-		}
-	}
-	if bumps != apiVersionRetryLimit {
-		t.Errorf("total successful bumps = %d, want %d", bumps, apiVersionRetryLimit)
+		t.Errorf("applyAPIVersion = %q, want /g2v34/service/x.json", got)
 	}
 }
 

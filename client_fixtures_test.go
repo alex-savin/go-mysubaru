@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // loadFixture loads a JSON fixture file from the fixtures directory
@@ -280,6 +281,7 @@ func TestSelectVehicleWithVehicleSetupErrorNoData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
+	msc.retryDelay = time.Millisecond
 
 	// Authenticate the client
 	ok, _, authErr := msc.Authenticate(context.Background())

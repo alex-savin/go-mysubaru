@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-26
+
+### Added
+
+- `Vehicle.LastCommandError()`: why the last remote command failed (for example
+  `ErrDoorNotClosed`), available once its channel has delivered `error`.
+- `Vehicle.ReportedAt()`, also in the JSON of a vehicle: when the vehicle sent its
+  readings. `Updated` is when they were fetched, which can be much later.
+- `Vehicle.FetchEVChargeSettings()`: returns the EV charging settings, which
+  `GetEVChargeSettings` only checked.
+- `Client.UpdatePIN()`: replaces the PIN and allows commands again after a
+  rejected PIN.
+- `IsCredentialsError()`, `ErrUnauthorized`, `ErrPasswordWarning`,
+  `ErrInvalidAccount`, `ErrCommandTimeout`, `ErrCommandCancelled` and
+  `ErrCommandFailed`.
+- Support for G4 vehicles and for the `COMPANION` and `COMPANION_PLUS`
+  subscriptions. Geofence, speed fence and curfew calls are now allowed on G3 and
+  G4 vehicles. Not verified on real G4 vehicles.
+
+### Changed
+
+- **Remote commands are sent once.** A command is repeated only if MySubaru says
+  it was not carried out (invalid token, vehicle busy). Previously any failure,
+  including a dropped connection, sent it up to four times.
+- **A command is `finished` only if the vehicle confirmed it.** A rejected or
+  failed command now ends with `error`. Every command channel ends with
+  `finished` or `error`, and an unread channel no longer blocks.
+- A login that MySubaru rejects is not sent again for an hour, and commands stop
+  after a rejected PIN, to avoid locking the account or the PIN.
+- `ErrRateLimited` (`tooManyAttempts`) is no longer retryable.
+- `UpdateClimateQuickPresets`, `UpdateClimateUserPresets` and
+  `SaveClimateUserPresets` report failures instead of ignoring them.
+- Sessions are renewed after 240 minutes.
+
+### Fixed
+
+- **Accounts with several vehicles**: data and commands could go to the wrong
+  vehicle, because the vehicle selected in the session was not tracked.
+- **Expired sessions**: HTTP 401 and HTML login pages start a new session, and
+  the request is repeated. The client could previously stay stuck while
+  `validateSession.json` still accepted the old session.
+- A 404 from one endpoint no longer changes the API version for all requests. The
+  version changes only when a newer one actually answers.
+- Null and placeholder readings no longer replace the last known fuel level,
+  range, odometer or position with 0 (or 90/180).
+- The result of a locate request now updates the vehicle's position.
+- Resolved troubles and deleted user presets disappear, and deleting the last
+  user preset works.
+- `RemoteUnlock` works: it used an invalid URL and did not send the PIN.
+- Millisecond timestamps are parsed correctly (`UnixTime`).
+- Rejection codes in the `NegativeAcknowledge:reason` form are recognized.
+- Cookies no longer accumulate on every request.
+
+## [2.0.1] - 2026-06-22
+
 ### Fixed
 
 - **Valet status on vehicles without valet mode**: `GetValetModeStatus` and
@@ -209,7 +264,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Session token management with automatic renewal
 - PIN verification for sensitive operations
 
-[Unreleased]: https://github.com/alex-savin/go-mysubaru/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/alex-savin/go-mysubaru/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/alex-savin/go-mysubaru/compare/v2.0.1...v2.1.0
+[2.0.1]: https://github.com/alex-savin/go-mysubaru/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/alex-savin/go-mysubaru/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/alex-savin/go-mysubaru/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/alex-savin/go-mysubaru/releases/tag/v1.0.0

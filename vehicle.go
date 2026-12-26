@@ -26,6 +26,10 @@ const (
 	// Service request constants
 	MaxServiceRequestAttempts = 15
 	ServiceRequestPollDelay   = 5 * time.Second
+
+	// maxScheduledPolls limits how long a scheduled command is followed (at three
+	// times the poll delay each, i.e. 75 minutes for a delay of up to 60).
+	maxScheduledPolls = 300
 )
 
 // Vehicle represents a Subaru vehicle with various attributes and methods to interact with it.
@@ -84,6 +88,13 @@ type Vehicle struct {
 	Updated time.Time
 	client  *Client
 
+	// lastCommandErr is the outcome of the last completed remote command;
+	// locatedAt is when the position of the last locate result was taken;
+	// reportedAt is when the vehicle sent the readings of the last status.
+	lastCommandErr error
+	locatedAt      time.Time
+	reportedAt     time.Time
+
 	// mu guards concurrent access to this vehicle's mutable state (the maps,
 	// GeoLocation, EVStatus, Updated, etc.). Polling, location updates, and
 	// command handlers run on independent goroutines and all touch the same
@@ -95,7 +106,8 @@ type Vehicle struct {
 
 // MarshalJSON provides custom JSON serialization for Vehicle.
 // It includes a computed "EV" field for backwards compatibility with clients
-// that check this field to determine if the vehicle is electric.
+// that check this field to determine if the vehicle is electric, and the time of
+// ReportedAt, if it is known.
 func (v *Vehicle) MarshalJSON() ([]byte, error) {
 	type VehicleAlias Vehicle // Alias to avoid infinite recursion
 
@@ -106,11 +118,26 @@ func (v *Vehicle) MarshalJSON() ([]byte, error) {
 	defer v.mu.RUnlock()
 	return json.Marshal(&struct {
 		*VehicleAlias
-		EV bool `json:"EV"` // Computed field for backwards compatibility
+		EV         bool      `json:"EV"` // Computed field for backwards compatibility
+		ReportedAt time.Time `json:"ReportedAt,omitzero"`
 	}{
 		VehicleAlias: (*VehicleAlias)(v),
 		EV:           slices.Contains(v.Features, FEATURE_PHEV),
+		ReportedAt:   v.reportedAt,
 	})
+}
+
+// ReportedAt returns when the vehicle sent the readings that GetVehicleStatus
+// returned last (doors, locks, fuel, odometer). It is zero if that is not known.
+//
+// MySubaru only stores what the vehicle sent. A vehicle reports on some events,
+// such as the end of a trip, and when it is asked to with GetLocation(ctx, true),
+// but not every time it is locked or unlocked. Updated, in contrast, is when the
+// readings were fetched, so it is recent even if they are old.
+func (v *Vehicle) ReportedAt() time.Time {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.reportedAt
 }
 
 // Door represents a door of a Subaru vehicle with its position, sub-position, status, and lock state.
@@ -280,7 +307,7 @@ func (v *Vehicle) Lock(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay":         "0",
 		"vin":           v.Vin,
-		"pin":           v.client.credentials.PIN,
+		"pin":           v.client.pin(),
 		"forceKeyInCar": "false"}
 	reqUrl := MOBILE_API_VERSION + urlToGen(apiURLs["API_LOCK"], v.getAPIGen())
 	pollingUrl := MOBILE_API_VERSION + apiURLs["API_REMOTE_SVC_STATUS"]
@@ -294,7 +321,7 @@ func (v *Vehicle) Unlock(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay":          "0",
 		"vin":            v.Vin,
-		"pin":            v.client.credentials.PIN,
+		"pin":            v.client.pin(),
 		"unlockDoorType": "ALL_DOORS_CMD"} // FRONT_LEFT_DOOR_CMD | ALL_DOORS_CMD
 	reqUrl := MOBILE_API_VERSION + urlToGen(apiURLs["API_UNLOCK"], v.getAPIGen())
 	pollingUrl := MOBILE_API_VERSION + apiURLs["API_REMOTE_SVC_STATUS"]
@@ -331,7 +358,7 @@ func (v *Vehicle) EngineStartWithProfile(ctx context.Context, run, delay int, ho
 	params := map[string]string{
 		"delay":                     strconv.Itoa(delay),
 		"vin":                       v.Vin,
-		"pin":                       v.client.credentials.PIN,
+		"pin":                       v.client.pin(),
 		"horn":                      strconv.FormatBool(horn),
 		"climateSettings":           "climateSettings",
 		"climateZoneFrontTemp":      DefaultClimateTemp,
@@ -402,7 +429,7 @@ func (v *Vehicle) EngineStop(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay": "0",
 		"vin":   v.Vin,
-		"pin":   v.client.credentials.PIN}
+		"pin":   v.client.pin()}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_REMOTE_ENGINE_STOP"]
 	pollingUrl := MOBILE_API_VERSION + apiURLs["API_REMOTE_SVC_STATUS"]
 
@@ -415,7 +442,7 @@ func (v *Vehicle) LightsStart(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay": "0",
 		"vin":   v.Vin,
-		"pin":   v.client.credentials.PIN}
+		"pin":   v.client.pin()}
 	reqUrl := MOBILE_API_VERSION + urlToGen(apiURLs["API_LIGHTS"], v.getAPIGen())
 	pollingUrl := MOBILE_API_VERSION + apiURLs["API_REMOTE_SVC_STATUS"]
 	if v.getAPIGen() == FEATURE_G1_TELEMATICS {
@@ -431,7 +458,7 @@ func (v *Vehicle) LightsStop(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay": "0",
 		"vin":   v.Vin,
-		"pin":   v.client.credentials.PIN}
+		"pin":   v.client.pin()}
 	reqUrl := MOBILE_API_VERSION + urlToGen(apiURLs["API_LIGHTS_STOP"], v.getAPIGen())
 	pollingUrl := MOBILE_API_VERSION + apiURLs["API_REMOTE_SVC_STATUS"]
 	if v.getAPIGen() == FEATURE_G1_TELEMATICS {
@@ -447,7 +474,7 @@ func (v *Vehicle) HornStart(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay": "0",
 		"vin":   v.Vin,
-		"pin":   v.client.credentials.PIN}
+		"pin":   v.client.pin()}
 	reqUrl := MOBILE_API_VERSION + urlToGen(apiURLs["API_HORN_LIGHTS"], v.getAPIGen())
 	pollingUrl := MOBILE_API_VERSION + apiURLs["API_REMOTE_SVC_STATUS"]
 	if v.getAPIGen() == FEATURE_G1_TELEMATICS {
@@ -463,7 +490,7 @@ func (v *Vehicle) HornStop(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay": "0",
 		"vin":   v.Vin,
-		"pin":   v.client.credentials.PIN}
+		"pin":   v.client.pin()}
 	reqUrl := MOBILE_API_VERSION + urlToGen(apiURLs["API_HORN_LIGHTS_STOP"], v.getAPIGen())
 	pollingUrl := MOBILE_API_VERSION + apiURLs["API_REMOTE_SVC_STATUS"]
 	if v.getAPIGen() == FEATURE_G1_TELEMATICS {
@@ -479,7 +506,7 @@ func (v *Vehicle) LockCancel(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay": "0",
 		"vin":   v.Vin,
-		"pin":   v.client.credentials.PIN}
+		"pin":   v.client.pin()}
 	reqUrl := MOBILE_API_VERSION + urlToGen(apiURLs["API_LOCK_CANCEL"], v.getAPIGen())
 	pollingUrl := MOBILE_API_VERSION + apiURLs["API_REMOTE_SVC_STATUS"]
 
@@ -492,7 +519,7 @@ func (v *Vehicle) UnlockCancel(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay": "0",
 		"vin":   v.Vin,
-		"pin":   v.client.credentials.PIN}
+		"pin":   v.client.pin()}
 	reqUrl := MOBILE_API_VERSION + urlToGen(apiURLs["API_UNLOCK_CANCEL"], v.getAPIGen())
 	pollingUrl := MOBILE_API_VERSION + apiURLs["API_REMOTE_SVC_STATUS"]
 
@@ -505,7 +532,7 @@ func (v *Vehicle) EngineStartCancel(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay": "0",
 		"vin":   v.Vin,
-		"pin":   v.client.credentials.PIN}
+		"pin":   v.client.pin()}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_REMOTE_ENGINE_START_CANCEL"]
 	pollingUrl := MOBILE_API_VERSION + apiURLs["API_REMOTE_SVC_STATUS"]
 
@@ -518,7 +545,7 @@ func (v *Vehicle) LightsCancel(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay": "0",
 		"vin":   v.Vin,
-		"pin":   v.client.credentials.PIN}
+		"pin":   v.client.pin()}
 	reqUrl := MOBILE_API_VERSION + urlToGen(apiURLs["API_LIGHTS_CANCEL"], v.getAPIGen())
 	pollingUrl := MOBILE_API_VERSION + apiURLs["API_REMOTE_SVC_STATUS"]
 	if v.getAPIGen() == FEATURE_G1_TELEMATICS {
@@ -534,7 +561,7 @@ func (v *Vehicle) HornLightsCancel(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay": "0",
 		"vin":   v.Vin,
-		"pin":   v.client.credentials.PIN}
+		"pin":   v.client.pin()}
 	reqUrl := MOBILE_API_VERSION + urlToGen(apiURLs["API_HORN_LIGHTS_CANCEL"], v.getAPIGen())
 	pollingUrl := MOBILE_API_VERSION + apiURLs["API_REMOTE_SVC_STATUS"]
 	if v.getAPIGen() == FEATURE_G1_TELEMATICS {
@@ -555,38 +582,32 @@ func (v *Vehicle) ChargeOn(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay": "0",
 		"vin":   v.Vin,
-		"pin":   v.client.credentials.PIN}
+		"pin":   v.client.pin()}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_EV_CHARGE_NOW"]
 	pollingUrl := MOBILE_API_VERSION + apiURLs["API_REMOTE_SVC_STATUS"]
 
 	return v.actuate(ctx, params, reqUrl, pollingUrl)
 }
 
-// GetEVChargeSettings
-// Retrieves the EV charging settings and schedules.
+// GetEVChargeSettings checks that the EV charging settings can be retrieved.
+// Use FetchEVChargeSettings to get the settings themselves.
 func (v *Vehicle) GetEVChargeSettings(ctx context.Context) error {
+	_, err := v.FetchEVChargeSettings(ctx)
+	return err
+}
+
+// FetchEVChargeSettings returns the EV charging settings and schedules exactly
+// as MySubaru reports them (JSON).
+func (v *Vehicle) FetchEVChargeSettings(ctx context.Context) (json.RawMessage, error) {
 	if !v.IsEV() {
 		v.client.logger.Error("vehicle is not an EV")
-		return errors.New("vehicle is not an EV")
+		return nil, errors.New("vehicle is not an EV")
 	}
-
-	if err := v.validateSubscriptionAndSession(ctx); err != nil {
-		return err
+	var settings json.RawMessage
+	if err := v.fetchInto(ctx, GET, "API_EV_FETCH_CHARGE_SETTINGS", nil, false, &settings); err != nil {
+		return nil, err
 	}
-
-	v.ensureVehicleSelected(ctx)
-
-	reqUrl := MOBILE_API_VERSION + apiURLs["API_EV_FETCH_CHARGE_SETTINGS"]
-	resp, err := v.client.execute(ctx, GET, reqUrl, map[string]string{}, false)
-	if err != nil {
-		v.client.logger.Error("error executing GetEVChargeSettings request", "error", err.Error())
-		return err
-	}
-
-	// TODO: Parse and store EV charge settings
-	v.client.logger.Debug("EV charge settings response", "data", string(resp.Data))
-
-	return nil
+	return settings, nil
 }
 
 // SaveEVChargeSettings
@@ -597,13 +618,8 @@ func (v *Vehicle) SaveEVChargeSettings(ctx context.Context, settings map[string]
 		return errors.New("vehicle is not an EV")
 	}
 
-	if err := v.validateSubscriptionAndSession(ctx); err != nil {
-		return err
-	}
-	v.ensureVehicleSelected(ctx)
-
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_EV_SAVE_CHARGE_SETTINGS"]
-	resp, err := v.client.execute(ctx, POST, reqUrl, settings, true)
+	resp, err := v.request(ctx, apiRequest{method: POST, url: reqUrl, params: settings, asJSON: true})
 	if err != nil {
 		v.client.logger.Error("error executing SaveEVChargeSettings request", "error", err.Error())
 		return err
@@ -622,17 +638,12 @@ func (v *Vehicle) DeleteEVChargeSchedule(ctx context.Context, scheduleID string)
 		return errors.New("vehicle is not an EV")
 	}
 
-	if err := v.validateSubscriptionAndSession(ctx); err != nil {
-		return err
-	}
-	v.ensureVehicleSelected(ctx)
-
 	params := map[string]string{
 		"scheduleId": scheduleID,
 	}
 
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_EV_DELETE_CHARGE_SCHEDULE"]
-	resp, err := v.client.execute(ctx, POST, reqUrl, params, true)
+	resp, err := v.request(ctx, apiRequest{method: POST, url: reqUrl, params: params, asJSON: true})
 	if err != nil {
 		v.client.logger.Error("error executing DeleteEVChargeSchedule request", "error", err.Error())
 		return err
@@ -648,15 +659,6 @@ func (v *Vehicle) DeleteEVChargeSchedule(ctx context.Context, scheduleID string)
 // If force is false, it reports the last known location from Subaru's records.
 // Returns a channel that will receive status updates about the location request.
 func (v *Vehicle) GetLocation(ctx context.Context, force bool) (chan string, error) {
-	// Validate (and quietly refresh) the session before executing, matching every
-	// other status/command method. Without this, the locate request fires with a
-	// token that may have expired since the last poll, producing an InvalidToken
-	// round-trip — and a re-auth+retry — on every location poll.
-	if !v.client.validateSession(ctx) {
-		v.client.logger.Error("session is not valid; re-authentication required")
-		return nil, ErrSessionExpired
-	}
-
 	var reqUrl, pollingUrl string
 	var params map[string]string
 	if force { // Sends a locate command to the vehicle to get real time position
@@ -664,7 +666,7 @@ func (v *Vehicle) GetLocation(ctx context.Context, force bool) (chan string, err
 		pollingUrl = MOBILE_API_VERSION + apiURLs["API_G2_LOCATE_STATUS"]
 		params = map[string]string{
 			"vin": v.Vin,
-			"pin": v.client.credentials.PIN}
+			"pin": v.client.pin()}
 		if v.getAPIGen() == FEATURE_G1_TELEMATICS {
 			reqUrl = MOBILE_API_VERSION + apiURLs["API_G1_LOCATE_UPDATE"]
 			pollingUrl = MOBILE_API_VERSION + apiURLs["API_G1_LOCATE_STATUS"]
@@ -672,7 +674,7 @@ func (v *Vehicle) GetLocation(ctx context.Context, force bool) (chan string, err
 	} else { // Reports the last location the vehicle has reported to Subaru
 		params = map[string]string{
 			"vin": v.Vin,
-			"pin": v.client.credentials.PIN}
+			"pin": v.client.pin()}
 		reqUrl = MOBILE_API_VERSION + urlToGen(apiURLs["API_LOCATE"], v.getAPIGen())
 	}
 
@@ -685,19 +687,14 @@ func (v *Vehicle) GetLocation(ctx context.Context, force bool) (chan string, err
 // it downloads them. If no presets are available, or if the connection fails,
 // appropriate handling should be implemented within the function.
 func (v *Vehicle) GetClimatePresets(ctx context.Context) error {
-	if err := v.validateSubscriptionAndSession(ctx); err != nil {
-		return err
-	}
-
-	v.ensureVehicleSelected(ctx)
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_FETCH_RES_SUBARU_PRESETS"]
-	resp, err := v.client.execute(ctx, GET, reqUrl, map[string]string{}, false)
+	resp, err := v.request(ctx, apiRequest{method: GET, url: reqUrl})
 	if err != nil {
 		v.client.logger.Error("error executing GetClimatePresets request", "error", err.Error())
 		return err
 	}
 
-	result := v.parseClimateData(string(resp.Data))
+	result := presetJSON(resp.Data)
 
 	var cProfiles []ClimateProfile
 	err = json.Unmarshal([]byte(result), &cProfiles)
@@ -716,28 +713,17 @@ func (v *Vehicle) GetClimatePresets(ctx context.Context) error {
 // GetClimateQuickPresets
 // Used while user uses "quick start engine" button in the app
 func (v *Vehicle) GetClimateQuickPresets(ctx context.Context) error {
-	if err := v.validateSubscriptionAndSession(ctx); err != nil {
-		return err
-	}
-	v.ensureVehicleSelected(ctx)
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_FETCH_RES_QUICK_START_SETTINGS"]
-	resp, err := v.client.execute(ctx, GET, reqUrl, map[string]string{}, false)
+	resp, err := v.request(ctx, apiRequest{method: GET, url: reqUrl})
 	if err != nil {
 		v.client.logger.Error("error executing GetClimateQuickPresets request", "error", err.Error())
 		return err
 	}
 
-	if resp == nil {
-		v.client.logger.Error("received nil response from GetClimateQuickPresets request")
-		return errors.New("received nil response from API")
+	result := presetJSON(resp.Data)
+	if result == "null" {
+		return nil // no quick start preset saved
 	}
-
-	// v.client.logger.Debug("http request output", "request", "GetClimateQuickPresets", "body", resp)
-
-	re1 := regexp.MustCompile(`\"`)
-	result := re1.ReplaceAllString(string(resp.Data), "")
-	re2 := regexp.MustCompile(`\\`)
-	result = re2.ReplaceAllString(result, `"`) // \u0022
 
 	var cp ClimateProfile
 	err = json.Unmarshal([]byte(result), &cp)
@@ -750,6 +736,9 @@ func (v *Vehicle) GetClimateQuickPresets(ctx context.Context) error {
 	cpn := strings.ToLower("quick_" + re.ReplaceAllString(cp.PresetType, "_$1") + "_" + strings.ReplaceAll(cp.Name, " ", "_"))
 
 	v.mu.Lock()
+	if v.ClimateProfiles == nil {
+		v.ClimateProfiles = make(map[string]ClimateProfile)
+	}
 	v.ClimateProfiles[cpn] = cp
 	v.Updated = time.Now()
 	v.mu.Unlock()
@@ -760,11 +749,6 @@ func (v *Vehicle) GetClimateQuickPresets(ctx context.Context) error {
 // Updates the quick climate presets by fetching them from the MySubaru API.
 // {"success":true,"data":null}
 func (v *Vehicle) UpdateClimateQuickPresets(ctx context.Context) error {
-	if err := v.validateSubscriptionAndSession(ctx); err != nil {
-		return err
-	}
-	v.ensureVehicleSelected(ctx)
-
 	params := map[string]string{
 		"name":                      "Cooling",
 		"runTimeMinutes":            "10",
@@ -780,9 +764,10 @@ func (v *Vehicle) UpdateClimateQuickPresets(ctx context.Context) error {
 		"startConfiguration":        "START_ENGINE_ALLOW_KEY_IN_IGNITION", // START_ENGINE_ALLOW_KEY_IN_IGNITION | ONLY FOR PHEV > START_CLIMATE_CONTROL_ONLY_ALLOW_KEY_IN_IGNITION
 	}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_SAVE_RES_QUICK_START_SETTINGS"]
-	resp, _ := v.client.execute(ctx, POST, reqUrl, params, true)
-
-	v.client.logger.Debug("http request output", "request", "UpdateClimateUserPresets", "body", resp)
+	if _, err := v.request(ctx, apiRequest{method: POST, url: reqUrl, params: params, asJSON: true}); err != nil {
+		v.client.logger.Error("error executing UpdateClimateQuickPresets request", "error", err.Error())
+		return err
+	}
 
 	return nil
 }
@@ -790,26 +775,14 @@ func (v *Vehicle) UpdateClimateQuickPresets(ctx context.Context) error {
 // GetClimateUserPresets retrieves user-defined climate presets from the MySubaru API.
 // These are custom presets created by the user through the Subaru app.
 func (v *Vehicle) GetClimateUserPresets(ctx context.Context) error {
-	if err := v.validateSubscriptionAndSession(ctx); err != nil {
-		return err
-	}
-	v.ensureVehicleSelected(ctx)
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_FETCH_RES_USER_PRESETS"]
-	resp, err := v.client.execute(ctx, GET, reqUrl, map[string]string{}, false)
+	resp, err := v.request(ctx, apiRequest{method: GET, url: reqUrl})
 	if err != nil {
 		v.client.logger.Error("error executing GetClimateUserPresets request", "error", err.Error())
 		return err
 	}
 
-	if resp == nil {
-		v.client.logger.Error("received nil response from GetClimateUserPresets request")
-		return errors.New("received nil response from API")
-	}
-
-	re1 := regexp.MustCompile(`\"`)
-	result := re1.ReplaceAllString(string(resp.Data), "")
-	re2 := regexp.MustCompile(`\\`)
-	result = re2.ReplaceAllString(result, `"`) // \u0022
+	result := presetJSON(resp.Data)
 
 	var rawProfiles []map[string]any
 	if err := json.Unmarshal([]byte(result), &rawProfiles); err != nil {
@@ -823,6 +796,12 @@ func (v *Vehicle) GetClimateUserPresets(ctx context.Context) error {
 	}
 
 	v.mu.Lock()
+	// Replace the cached user presets, so that deleted ones disappear.
+	for name := range v.ClimateProfiles {
+		if strings.EqualFold(v.ClimateProfiles[name].PresetType, "userPreset") {
+			delete(v.ClimateProfiles, name)
+		}
+	}
 	v.processClimateProfiles(profiles)
 	v.Updated = time.Now()
 	v.mu.Unlock()
@@ -832,10 +811,6 @@ func (v *Vehicle) GetClimateUserPresets(ctx context.Context) error {
 // UpdateClimateUserPresets
 // Updates the user's climate presets by fetching them from the MySubaru API.
 func (v *Vehicle) UpdateClimateUserPresets(ctx context.Context) error {
-	if err := v.validateSubscriptionAndSession(ctx); err != nil {
-		return err
-	}
-	v.ensureVehicleSelected(ctx)
 	params := map[string]string{
 		"presetType":                "userPreset",
 		"name":                      "Cooling",
@@ -852,9 +827,10 @@ func (v *Vehicle) UpdateClimateUserPresets(ctx context.Context) error {
 		// "disabled":                  "false",
 	}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_SAVE_RES_SETTINGS"]
-	resp, _ := v.client.execute(ctx, POST, reqUrl, params, false)
-
-	v.client.logger.Debug("http request output", "request", "UpdateClimateUserPresets", "body", resp)
+	if _, err := v.request(ctx, apiRequest{method: POST, url: reqUrl, params: params}); err != nil {
+		v.client.logger.Error("error executing UpdateClimateUserPresets request", "error", err.Error())
+		return err
+	}
 
 	return nil
 }
@@ -872,47 +848,25 @@ func (v *Vehicle) SaveClimateUserPresets(ctx context.Context, presets []ClimateP
 		return errors.New("maximum of 4 user presets allowed")
 	}
 
-	// Validate session before executing the request
-	if !v.client.validateSession(ctx) {
-		v.client.logger.Error("session is not valid; re-authentication required")
-		return ErrSessionExpired
-	}
-
-	if v.Vin != v.client.getCurrentVin() {
-		v.selectVehicle(ctx)
-	}
-
-	// Ensure all presets have required fields
-	for i := range presets {
-		presets[i].PresetType = "userPreset"
-		presets[i].CanEdit = "true"
-		presets[i].Disabled = "false"
+	// Work on a copy, so the caller's presets are left alone. An empty list must
+	// be sent as [] (delete all), not as null.
+	body := append(make([]ClimateProfile, 0, len(presets)), presets...)
+	for i := range body {
+		body[i].PresetType = "userPreset"
+		body[i].CanEdit = "true"
+		body[i].Disabled = "false"
 		if v.IsEV() {
-			presets[i].StartConfiguration = "START_CLIMATE_CONTROL_ONLY_ALLOW_KEY_IN_IGNITION"
+			body[i].StartConfiguration = START_CONFIG_DEFAULT_EV
 		} else {
-			presets[i].StartConfiguration = "START_ENGINE_ALLOW_KEY_IN_IGNITION"
+			body[i].StartConfiguration = START_CONFIG_DEFAULT_RES
 		}
 	}
 
-	// Convert presets to JSON for the request body
-	presetsJSON, err := json.Marshal(presets)
-	if err != nil {
-		v.client.logger.Error("error marshaling presets to JSON", "error", err.Error())
-		return err
-	}
-
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_SAVE_RES_SETTINGS"]
-	httpClient := v.client.httpC()
-	resp, err := httpClient.R().
-		SetHeader("Content-Type", "application/json").
-		SetBody(presetsJSON).
-		Post(httpClient.BaseURL() + reqUrl)
-	if err != nil {
+	if _, err := v.request(ctx, apiRequest{method: POST, url: reqUrl, body: body}); err != nil {
 		v.client.logger.Error("error saving climate presets", "error", err.Error())
 		return err
 	}
-
-	v.client.logger.Debug("http request output", "request", "SaveClimateUserPresets", "status", resp.StatusCode())
 
 	// Refresh the presets after saving
 	return v.GetClimateUserPresets(ctx)
@@ -935,6 +889,7 @@ func (v *Vehicle) DeleteClimateUserPreset(ctx context.Context, presetName string
 	var updatedPresets []ClimateProfile
 	found := false
 
+	v.mu.RLock()
 	for _, profile := range v.ClimateProfiles {
 		if strings.EqualFold(profile.PresetType, "userPreset") {
 			if strings.EqualFold(profile.Name, presetName) {
@@ -944,6 +899,9 @@ func (v *Vehicle) DeleteClimateUserPreset(ctx context.Context, presetName string
 			updatedPresets = append(updatedPresets, profile)
 		}
 	}
+
+	v.mu.RUnlock()
+	slices.SortFunc(updatedPresets, func(a, b ClimateProfile) int { return strings.Compare(a.Name, b.Name) })
 
 	if !found {
 		return fmt.Errorf("user preset '%s' not found", presetName)
@@ -955,36 +913,141 @@ func (v *Vehicle) DeleteClimateUserPreset(ctx context.Context, presetName string
 	return v.SaveClimateUserPresets(ctx, updatedPresets)
 }
 
-// GetVehicleStatus .
 // updateVehicleFromStatus updates basic vehicle fields from VehicleStatus data.
-func (v *Vehicle) updateVehicleFromStatus(vs *VehicleStatus) {
-	v.EngineState = vs.VehicleStateType
-	v.Odometer.Miles = vs.OdometerValue
-	v.Odometer.Kilometers = vs.OdometerValueKm
-	v.DistanceToEmpty.Miles = int(vs.DistanceToEmptyFuelMiles)
-	v.DistanceToEmpty.Kilometers = vs.DistanceToEmptyFuelKilometers
-	v.DistanceToEmpty.Miles10s = vs.DistanceToEmptyFuelMiles10s
-	v.DistanceToEmpty.Kilometers10s = vs.DistanceToEmptyFuelKilometers10s
-	if vs.RemainingFuelPercent >= 0 && vs.RemainingFuelPercent <= 100 {
-		v.DistanceToEmpty.Percentage = vs.RemainingFuelPercent
+// has reports whether a (JSON) field carried a usable value; the last known
+// value is kept for the others.
+func (v *Vehicle) updateVehicleFromStatus(vs *VehicleStatus, has func(string) bool) {
+	setIf(vs.EventDate.Unix() > 0, &v.reportedAt, vs.EventDate.UTC())
+	if has("vehicleStateType") {
+		v.EngineState = normalizeEngineState(vs.VehicleStateType)
 	}
-	v.FuelConsumptionAvg.MPG = float64(vs.AvgFuelConsumptionMpg)
-	v.FuelConsumptionAvg.LP100Km = float64(vs.AvgFuelConsumptionLitersPer100Kilometers)
-	v.GeoLocation.Latitude = float64(vs.Latitude)
-	v.GeoLocation.Longitude = float64(vs.Longitude)
-	v.GeoLocation.Heading = vs.Heading
+	setIf(has("odometerValue"), &v.Odometer.Miles, vs.OdometerValue)
+	setIf(has("odometerValueKilometers"), &v.Odometer.Kilometers, vs.OdometerValueKm)
+	setIf(has("distanceToEmptyFuelMiles"), &v.DistanceToEmpty.Miles, int(vs.DistanceToEmptyFuelMiles))
+	setIf(has("distanceToEmptyFuelKilometers"), &v.DistanceToEmpty.Kilometers, vs.DistanceToEmptyFuelKilometers)
+	setIf(has("distanceToEmptyFuelMiles10s"), &v.DistanceToEmpty.Miles10s, vs.DistanceToEmptyFuelMiles10s)
+	setIf(has("distanceToEmptyFuelKilometers10s"), &v.DistanceToEmpty.Kilometers10s, vs.DistanceToEmptyFuelKilometers10s)
+	setIf(has("remainingFuelPercent") && vs.RemainingFuelPercent >= 0 && vs.RemainingFuelPercent <= 100,
+		&v.DistanceToEmpty.Percentage, vs.RemainingFuelPercent)
+	setIf(has("avgFuelConsumptionMpg"), &v.FuelConsumptionAvg.MPG, vs.AvgFuelConsumptionMpg)
+	setIf(has("avgFuelConsumptionLitersPer100Kilometers"), &v.FuelConsumptionAvg.LP100Km, vs.AvgFuelConsumptionLitersPer100Kilometers)
+
+	// Skip a position that is older than the last locate result.
+	if has("latitude") && has("longitude") && isValidLocation(vs.Latitude, vs.Longitude) &&
+		(vs.EventDate.Unix() <= 0 || !vs.EventDate.Before(v.locatedAt)) {
+		v.GeoLocation.Latitude = vs.Latitude
+		v.GeoLocation.Longitude = vs.Longitude
+		setIf(has("positionHeadingDegree"), &v.GeoLocation.Heading, vs.Heading)
+		if vs.EventDate.Unix() > 0 {
+			v.GeoLocation.Updated = CustomTime1{vs.EventDate.UTC()}
+		}
+	}
 }
 
 // updateEVStatusFromStatus updates EV-specific fields if this is an EV.
-func (v *Vehicle) updateEVStatusFromStatus(vs *VehicleStatus) {
+func (v *Vehicle) updateEVStatusFromStatus(vs *VehicleStatus, has func(string) bool) {
 	if !v.IsEV() {
 		return
 	}
-	v.EVStatus.StateOfChargePercent = int(vs.EvStateOfChargePercent)
-	v.EVStatus.DistanceToEmptyMiles = vs.EvDistanceToEmptyMiles
-	v.EVStatus.DistanceToEmptyKm = vs.EvDistanceToEmptyKilometers
-	v.EVStatus.DistanceToEmptyByStateMiles = vs.EvDistanceToEmptyByStateMiles
-	v.EVStatus.DistanceToEmptyByStateKm = vs.EvDistanceToEmptyByStateKilometers
+	setIf(has("evStateOfChargePercent"), &v.EVStatus.StateOfChargePercent, int(vs.EvStateOfChargePercent))
+	setIf(has("evDistanceToEmptyMiles"), &v.EVStatus.DistanceToEmptyMiles, vs.EvDistanceToEmptyMiles)
+	setIf(has("evDistanceToEmptyKilometers"), &v.EVStatus.DistanceToEmptyKm, vs.EvDistanceToEmptyKilometers)
+	setIf(has("evDistanceToEmptyByStateMiles"), &v.EVStatus.DistanceToEmptyByStateMiles, vs.EvDistanceToEmptyByStateMiles)
+	setIf(has("evDistanceToEmptyByStateKilometers"), &v.EVStatus.DistanceToEmptyByStateKm, vs.EvDistanceToEmptyByStateKilometers)
+}
+
+func setIf[T any](ok bool, dst *T, val T) {
+	if ok {
+		*dst = val
+	}
+}
+
+// normalizeEngineState maps the older "IGN-ON" to "IGNITION_ON".
+func normalizeEngineState(state string) string {
+	if state == "IGN-ON" {
+		return IGNITION_ON
+	}
+	return state
+}
+
+// isValidLocation rejects the placeholders sent when the position is unknown:
+// some vehicles push 90/180 after shutdown.
+func isValidLocation(lat, lon float64) bool {
+	if lat == 90 && lon == 180 || lat == 0 && lon == 0 {
+		return false
+	}
+	return ValidateCoordinates(lat, lon) == nil
+}
+
+// unmarshalSensors decodes a JSON object of sensor readings into out, leaving
+// out the fields that hold null or a "no data" placeholder. The returned
+// function reports whether a field carried a usable value.
+func unmarshalSensors(data json.RawMessage, out any) (has func(string) bool, err error) {
+	var fields map[string]json.RawMessage
+	if err = json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	for name, raw := range fields {
+		if isNoData(raw) {
+			delete(fields, name)
+		}
+	}
+	clean, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	if err = json.Unmarshal(clean, out); err != nil {
+		return nil, err
+	}
+	return func(name string) bool {
+		_, ok := fields[name]
+		return ok
+	}, nil
+}
+
+// isNoData reports whether a raw sensor reading is null or one of the values
+// that stand for "no reading".
+func isNoData(raw json.RawMessage) bool {
+	switch strings.ToUpper(strings.TrimSpace(strings.Trim(string(raw), `"`))) {
+	case "", "NULL", "NONE", "UNKNOWN", "NOT_EQUIPPED", "16383", "32767", "65535", "-64":
+		return true
+	}
+	return false
+}
+
+// updateLocation applies the result of a locate request, if it has a position.
+func (v *Vehicle) updateLocation(result json.RawMessage) {
+	var loc struct {
+		Latitude  *float64    `json:"latitude"`
+		Longitude *float64    `json:"longitude"`
+		Heading   json.Number `json:"heading"`
+		Speed     json.Number `json:"speed"`
+		Timestamp json.Number `json:"locationTimestamp"` // Unix time in milliseconds
+	}
+	if err := json.Unmarshal(result, &loc); err != nil {
+		v.client.logger.Debug("locate result has no readable position", "error", err.Error())
+		return
+	}
+	if loc.Latitude == nil || loc.Longitude == nil || !isValidLocation(*loc.Latitude, *loc.Longitude) {
+		v.client.logger.Debug("vehicle position is not available; keeping the last known one")
+		return
+	}
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.GeoLocation.Latitude = *loc.Latitude
+	v.GeoLocation.Longitude = *loc.Longitude
+	if heading, err := loc.Heading.Float64(); err == nil {
+		v.GeoLocation.Heading = int(heading)
+	}
+	if speed, err := loc.Speed.Float64(); err == nil {
+		v.GeoLocation.Speed = int(speed)
+	}
+	if ms, err := loc.Timestamp.Int64(); err == nil && ms > 0 {
+		v.locatedAt = time.UnixMilli(ms).UTC()
+		v.GeoLocation.Updated = CustomTime1{v.locatedAt}
+	}
+	v.Updated = time.Now()
 }
 
 // isPartField checks if a field name represents a parseable vehicle part.
@@ -995,32 +1058,28 @@ func isPartField(name string) bool {
 		strings.HasPrefix(name, "TirePressure")
 }
 
+// GetVehicleStatus refreshes the readings that the vehicle last reported to
+// Subaru (odometer, fuel, tires, doors, windows, locks, position).
 func (v *Vehicle) GetVehicleStatus(ctx context.Context) error {
-	if err := v.validateSubscriptionAndSession(ctx); err != nil {
-		return err
-	}
-
-	v.ensureVehicleSelected(ctx)
 	reqUrl := MOBILE_API_VERSION + urlToGen(apiURLs["API_VEHICLE_STATUS"], v.getAPIGen())
-	resp, err := v.client.execute(ctx, GET, reqUrl, map[string]string{}, false)
+	resp, err := v.request(ctx, apiRequest{method: GET, url: reqUrl})
 	if err != nil {
 		v.client.logger.Error("error while executing GetVehicleStatus request", "request", "GetVehicleStatus", "error", err.Error())
 		return err
 	}
 
 	var vs VehicleStatus
-	if err = json.Unmarshal(resp.Data, &vs); err != nil {
+	has, err := unmarshalSensors(resp.Data, &vs)
+	if err != nil {
 		v.client.logger.Error("error while parsing json", "request", "GetVehicleStatus", "error", err.Error())
 		return err
 	}
 
 	// Guard the in-memory mutations against concurrent pollers/marshalers.
-	// ensureVehicleSelected and the HTTP request above run outside this lock
-	// (they take the lock separately or not at all), so there is no re-entry.
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.updateVehicleFromStatus(&vs)
-	v.updateEVStatusFromStatus(&vs)
+	v.updateVehicleFromStatus(&vs, has)
+	v.updateEVStatusFromStatus(&vs, has)
 
 	val := reflect.ValueOf(vs)
 	typeOfS := val.Type()
@@ -1048,7 +1107,7 @@ func isBadValue(val any) bool {
 		if upper == "UNKNOWN" || upper == "NOT_EQUIPPED" {
 			return true
 		}
-		if s == "None" || s == "16383" || s == "65535" || s == "-64" {
+		if s == "None" || s == "16383" || s == "32767" || s == "65535" || s == "-64" {
 			return true
 		}
 	case int:
@@ -1068,23 +1127,12 @@ func isBadValue(val any) bool {
 // GetVehicleCondition retrieves the current condition/status of various vehicle components
 // such as doors, windows, and tires from the MySubaru API.
 func (v *Vehicle) GetVehicleCondition(ctx context.Context) error {
-	if err := v.validateSubscriptionAndSession(ctx); err != nil {
-		return err
-	}
-	v.ensureVehicleSelected(ctx)
 	reqUrl := MOBILE_API_VERSION + urlToGen(apiURLs["API_CONDITION"], v.getAPIGen())
-	resp, err := v.client.execute(ctx, GET, reqUrl, map[string]string{}, false)
+	resp, err := v.request(ctx, apiRequest{method: GET, url: reqUrl})
 	if err != nil {
 		v.client.logger.Error("error executing GetVehicleCondition request", "error", err.Error())
 		return err
 	}
-
-	if resp == nil {
-		v.client.logger.Error("received nil response from GetVehicleCondition request")
-		return errors.New("received nil response from API")
-	}
-
-	// v.client.logger.Info("http request output", "request", "GetVehicleCondition", "body", resp)
 
 	var sr ServiceRequest
 	err = json.Unmarshal(resp.Data, &sr)
@@ -1092,26 +1140,30 @@ func (v *Vehicle) GetVehicleCondition(ctx context.Context) error {
 		v.client.logger.Error("error while parsing json", "request", "GetVehicleCondition", "error", err.Error())
 		return err
 	}
-	// v.client.logger.Debug("http request output", "request", "GetVehicleCondition", "body", resp)
+	if isJSONStringOrNull(sr.Result) {
+		if sr.ErrorCode != "" {
+			return ParseAPIError(sr.ErrorCode)
+		}
+		return errors.New("vehicle condition is not available")
+	}
 
 	var vc VehicleCondition
-	err = json.Unmarshal(sr.Result, &vc)
+	has, err := unmarshalSensors(sr.Result, &vc)
 	if err != nil {
 		v.client.logger.Error("error while parsing json", "request", "GetVehicleCondition", "error", err.Error())
 		return err
 	}
-	// v.client.logger.Debug("http request output", "request", "GetVehicleCondition", "body", resp)
-
 	// Guard the in-memory mutations against concurrent pollers/marshalers.
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
 	// Parse EV-specific fields if this is an EV
 	if v.IsEV() {
-		v.EVStatus.StateOfChargePercent = vc.EvStateOfChargePercent
-		v.EVStatus.IsPluggedIn = vc.EvIsPluggedIn
-		v.EVStatus.ChargerStateType = vc.EvChargerStateType
-		v.EVStatus.StateOfChargeMode = vc.EvStateOfChargeMode
+		setIf(has("evStateOfChargePercent"), &v.EVStatus.StateOfChargePercent, vc.EvStateOfChargePercent)
+		setIf(has("evIsPluggedIn"), &v.EVStatus.IsPluggedIn, vc.EvIsPluggedIn)
+		setIf(has("evChargerStateType"), &v.EVStatus.ChargerStateType, vc.EvChargerStateType)
+		setIf(has("evStateOfChargeMode"), &v.EVStatus.StateOfChargeMode, vc.EvStateOfChargeMode)
+		// Empty when unknown (e.g. not charging), so always update it.
 		v.EVStatus.TimeToFullyCharged = vc.EvTimeToFullyCharged
 	}
 
@@ -1149,8 +1201,14 @@ func (v *Vehicle) GetVehicleHealth(ctx context.Context) error {
 		return err
 	}
 
+	if vh.VehicleHealthItems == nil {
+		return nil // no report; keep the last known one
+	}
+
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	// Start over, so that resolved troubles disappear.
+	v.Troubles = make(map[string]Trouble)
 	for i, vhi := range vh.VehicleHealthItems {
 		// v.client.logger.Debug("vehicle health item", "id", i, "item", vhi)
 		if vhi.IsTrouble {
@@ -1179,94 +1237,161 @@ func (v *Vehicle) GetFeaturesList() {
 }
 
 // actuate launches a remote service request on its own goroutine and returns a
-// channel that receives the service state transitions ("started", "stopping",
-// "finished", "error"). It centralizes the goroutine/channel lifecycle shared by
-// every remote command (lock, unlock, engine, horn/lights, fences, etc.).
-// Cancelling ctx stops the polling goroutine; pass a context that outlives the
-// command (not a short per-request one) if polling should run to completion.
+// channel that receives its state transitions ("started", "stopping",
+// "scheduled", ...). The last value is always "finished" (the vehicle confirmed
+// the command) or "error" (see LastCommandError), after which the channel is
+// closed. Cancelling ctx stops the polling goroutine; pass a context that
+// outlives the command (not a short per-request one) if polling should run to
+// completion.
 func (v *Vehicle) actuate(ctx context.Context, params map[string]string, reqUrl, pollingUrl string) (chan string, error) {
-	// Buffer for every possible state emission (one per polling attempt) so the
-	// goroutine never blocks on send — even if the caller stops draining after
-	// its own timeout — which would otherwise leak the goroutine.
-	ch := make(chan string, MaxServiceRequestAttempts+1)
+	ch := make(chan string, MaxServiceRequestAttempts+2)
+	// Never block on a caller that has stopped reading: drop intermediate states
+	// once the buffer is full, always keeping room for the final one.
+	progress := func(state string) {
+		if len(ch) < cap(ch)-1 {
+			ch <- state
+		}
+	}
 	go func() {
 		defer close(ch)
-		v.executeServiceRequest(ctx, params, reqUrl, pollingUrl, ch, 1)
+		err := v.runCommand(ctx, params, reqUrl, pollingUrl, progress)
+		v.mu.Lock()
+		v.lastCommandErr = err
+		v.mu.Unlock()
+		if err != nil {
+			v.client.logger.Error("remote command failed", "request", reqUrl, "error", err.Error())
+			ch <- "error"
+			return
+		}
+		v.client.logger.Debug("remote command completed successfully", "request", reqUrl)
+		ch <- "finished"
 	}()
 	return ch, nil
 }
 
-// executeServiceRequest
-// Executes a service request to the Subaru API and handles the response.
-func (v *Vehicle) executeServiceRequest(ctx context.Context, params map[string]string, reqUrl, pollingUrl string, ch chan string, attempt int) error {
-	if attempt >= MaxServiceRequestAttempts {
-		v.client.logger.Error("maximum attempts reached for service request", "request", reqUrl, "attempts", attempt)
-		ch <- "error"
-		return errors.New("maximum attempts reached for service request")
+// LastCommandError returns why the most recently completed remote command
+// failed, or nil if it succeeded. It is up to date once the command's channel
+// has delivered its final state.
+func (v *Vehicle) LastCommandError() error {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.lastCommandErr
+}
+
+// runCommand sends a remote command once and polls its status until it ends. It
+// returns nil only if the vehicle confirmed the command.
+func (v *Vehicle) runCommand(ctx context.Context, params map[string]string, reqUrl, pollingUrl string, progress func(string)) error {
+	if v.client.pinRejected.Load() {
+		return fmt.Errorf("command not sent, because the PIN was rejected before: %w", ErrInvalidPIN)
+	}
+	if pollingUrl == "" {
+		pollingUrl = MOBILE_API_VERSION + apiURLs["API_REMOTE_SVC_STATUS"]
 	}
 
-	// Check subscription + session. On failure, emit a terminal state so a caller
-	// blocked on the channel sees the failure instead of a silent empty close.
-	if err := v.validateSubscriptionAndSession(ctx); err != nil {
-		ch <- "error"
-		return err
+	resp, err := v.request(ctx, apiRequest{method: POST, url: reqUrl, params: params, asJSON: true})
+	if err != nil {
+		return v.commandError(err)
 	}
-	v.ensureVehicleSelected(ctx)
 
-	var resp *Response
-	var err error
-	if attempt == 1 {
-		resp, err = v.client.execute(ctx, POST, reqUrl, params, true)
-		if err != nil {
-			v.client.logger.Error("error while executing service request", "request", reqUrl, "error", err.Error())
-			ch <- "error"
-			return err
+	var requestID string
+	scheduledPolls := 0
+	for polls := 0; polls < MaxServiceRequestAttempts; {
+		// dataName field has the list of the states [ remoteServiceStatus | errorResponse ]
+		if resp.DataName != "remoteServiceStatus" {
+			return fmt.Errorf("unexpected response to a remote command: %q", resp.DataName)
 		}
-	} else {
-		resp, err = v.client.execute(ctx, GET, pollingUrl, params, false)
-		if err != nil {
-			v.client.logger.Error("error while executing service request status polling", "request", reqUrl, "error", err.Error())
-			ch <- "error"
-			return err
+		sr, ok := v.parseServiceRequest(resp.Data)
+		if !ok {
+			return errors.New("error while parsing service request json")
 		}
-	}
+		if sr.ServiceRequestID != "" {
+			requestID = sr.ServiceRequestID // absent once the request has finished
+		}
 
-	// dataName field has the list of the states [ remoteServiceStatus | errorResponse ]
-	if resp.DataName == "remoteServiceStatus" {
-		if sr, ok := v.parseServiceRequest([]byte(resp.Data)); ok {
-			ch <- sr.RemoteServiceState
-			switch sr.RemoteServiceState {
-
-			case "finished":
-				// Finished RemoteServiceState Service Request does not include Service Request ID
-				v.client.logger.Debug("Remote service request completed successfully")
-
-			case "started":
-				if err := sleepCtx(ctx, ServiceRequestPollDelay); err != nil {
-					ch <- "error"
-					return err
-				}
-				v.client.logger.Debug("MySubaru API reports remote service request (started) is in progress", "id", sr.ServiceRequestID)
-				v.executeServiceRequest(ctx, map[string]string{"serviceRequestId": sr.ServiceRequestID}, reqUrl, pollingUrl, ch, attempt+1)
-
-			case "stopping":
-				if err := sleepCtx(ctx, ServiceRequestPollDelay); err != nil {
-					ch <- "error"
-					return err
-				}
-				v.client.logger.Debug("MySubaru API reports remote service request (stopping) is in progress", "id", sr.ServiceRequestID)
-				v.executeServiceRequest(ctx, map[string]string{"serviceRequestId": sr.ServiceRequestID}, reqUrl, pollingUrl, ch, attempt+1)
-
-			default:
-				v.client.logger.Debug("MySubaru API reports remote service request (default)")
-				v.executeServiceRequest(ctx, map[string]string{"serviceRequestId": sr.ServiceRequestID}, reqUrl, pollingUrl, ch, attempt+1)
+		state := strings.ToLower(sr.RemoteServiceState)
+		if state == "finished" || state == "failed" {
+			if err = serviceRequestError(&sr, resp.Data); err != nil {
+				return v.commandError(err)
+			}
+			if isLocateURL(reqUrl) {
+				v.updateLocation(sr.Result)
 			}
 			return nil
 		}
-		v.client.logger.Error("error while parsing service request json", "request", reqUrl, "response", resp.Data)
-		return errors.New("error while parsing service request json")
+		if requestID == "" {
+			return errors.New("remote command status cannot be tracked: no service request ID")
+		}
+		progress(state)
+
+		wait := v.client.commandPollDelay
+		if state == "scheduled" && scheduledPolls < maxScheduledPolls {
+			// Waiting for a delayed start, which can take up to an hour.
+			scheduledPolls++
+			wait *= 3
+		} else {
+			polls++
+		}
+		v.client.logger.Debug("remote command is in progress", "state", state, "id", requestID)
+		if err = sleepCtx(ctx, wait); err != nil {
+			return err
+		}
+		resp, err = v.request(ctx, apiRequest{method: GET, url: pollingUrl, params: map[string]string{"serviceRequestId": requestID}})
+		if err != nil {
+			return fmt.Errorf("cannot get the status of the command: %w", v.commandError(err))
+		}
 	}
-	return errors.New("response is not a service request")
+	return errors.New("the vehicle did not confirm the command in time")
+}
+
+// isLocateURL reports whether a command asks for the vehicle's position.
+func isLocateURL(reqURL string) bool {
+	for _, key := range []string{"API_LOCATE", "API_G1_LOCATE_UPDATE", "API_G2_LOCATE_UPDATE"} {
+		for _, gen := range []string{FEATURE_G1_TELEMATICS, FEATURE_G2_TELEMATICS} {
+			if strings.HasSuffix(reqURL, urlToGen(apiURLs[key], gen)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// commandError recognizes a rejected PIN and blocks further commands until the
+// PIN is changed, because repeated attempts lock it.
+func (v *Vehicle) commandError(err error) error {
+	var rejected loginRejectedError
+	if errors.As(err, &rejected) {
+		return err
+	}
+	if errors.Is(err, ErrInvalidCredentials) || errors.Is(err, ErrInvalidPIN) {
+		v.client.pinRejected.Store(true)
+		return ErrInvalidPIN
+	}
+	return err
+}
+
+// serviceRequestError returns why an ended service request failed, or nil if it
+// succeeded. "finished" only means that processing has ended: a command the
+// vehicle rejected also finishes, with success=false.
+func serviceRequestError(sr *ServiceRequest, data json.RawMessage) error {
+	var outcome struct {
+		Success *bool `json:"success"`
+	}
+	_ = json.Unmarshal(data, &outcome) // parsed before
+	failed := strings.EqualFold(sr.RemoteServiceState, "failed") || (outcome.Success != nil && !*outcome.Success)
+	switch {
+	case !failed:
+		return nil
+	case sr.ErrorCode != "":
+		err := ParseAPIError(sr.ErrorCode)
+		if sr.ErrorDescription != "" {
+			return fmt.Errorf("%w (%s)", err, sr.ErrorDescription)
+		}
+		return err
+	case sr.Cancelled:
+		return ErrCommandCancelled
+	default:
+		return ErrCommandFailed
+	}
 }
 
 // parseServiceRequest parses the JSON response from a service request into a ServiceRequest struct.
@@ -1281,28 +1406,7 @@ func (v *Vehicle) parseServiceRequest(b []byte) (ServiceRequest, bool) {
 	return sr, true
 }
 
-// selectVehicle selects this vehicle in the client's session if it's not already selected.
-// This ensures that subsequent API calls operate on the correct vehicle.
-func (v *Vehicle) selectVehicle(ctx context.Context) {
-	if v.client.getCurrentVin() != v.Vin {
-		vData, err := v.client.SelectVehicle(ctx, v.Vin)
-		if err != nil || vData == nil {
-			v.client.logger.Debug("cannot get vehicle data", "vin", v.Vin, "error", err)
-			return
-		}
-		v.mu.Lock()
-		v.SubscriptionStatus = vData.SubscriptionStatus
-		v.GeoLocation.Latitude = vData.VehicleGeoPosition.Latitude
-		v.GeoLocation.Longitude = vData.VehicleGeoPosition.Longitude
-		v.GeoLocation.Heading = vData.VehicleGeoPosition.Heading
-		v.GeoLocation.Speed = vData.VehicleGeoPosition.Speed
-		v.GeoLocation.Updated = vData.VehicleGeoPosition.Timestamp
-		v.Updated = time.Now()
-		v.mu.Unlock()
-	}
-}
-
-// getAPIGen returns the Subaru telematics API generation (g1, g2, g3) for this vehicle
+// getAPIGen returns the Subaru telematics API generation (g1 to g4) for this vehicle
 // based on the features present in the vehicle configuration.
 func (v *Vehicle) getAPIGen() string {
 	if slices.Contains(v.Features, FEATURE_G1_TELEMATICS) {
@@ -1313,6 +1417,9 @@ func (v *Vehicle) getAPIGen() string {
 	}
 	if slices.Contains(v.Features, FEATURE_G3_TELEMATICS) {
 		return "g3"
+	}
+	if slices.Contains(v.Features, FEATURE_G4_TELEMATICS) {
+		return "g4"
 	}
 	return "unknown"
 }
@@ -1325,7 +1432,23 @@ func (v *Vehicle) IsEV() bool {
 // getRemoteOptionsStatus returns true if this vehicle has remote service options available
 // (requires appropriate subscription features).
 func (v *Vehicle) getRemoteOptionsStatus() bool {
-	return slices.Contains(v.SubscriptionFeatures, FEATURE_REMOTE)
+	return slices.Contains(v.SubscriptionFeatures, FEATURE_REMOTE) ||
+		slices.Contains(v.SubscriptionFeatures, FEATURE_COMPANION_PLUS)
+}
+
+// checkAlertSupport returns an error unless the vehicle supports the named alert
+// feature, which needs G2 or newer telematics and a safety subscription.
+func (v *Vehicle) checkAlertSupport(feature string) error {
+	switch v.getAPIGen() {
+	case FEATURE_G2_TELEMATICS, FEATURE_G3_TELEMATICS, FEATURE_G4_TELEMATICS:
+	default:
+		return errors.New(feature + " feature requires G2 telematics")
+	}
+	if !slices.Contains(v.SubscriptionFeatures, FEATURE_SAFETY) &&
+		!slices.Contains(v.SubscriptionFeatures, FEATURE_COMPANION) {
+		return errors.New(feature + " feature requires Safety Plus subscription")
+	}
+	return nil
 }
 
 // parseParts parses vehicle component data from API responses and updates the corresponding
@@ -1500,12 +1623,8 @@ func toInt(value any) int {
 //   - entryAlert: Alert when vehicle enters the geofence
 //   - exitAlert: Alert when vehicle exits the geofence
 func (v *Vehicle) SetGeoFence(ctx context.Context, latitude, longitude float64, radius int, name string, enabled, entryAlert, exitAlert bool) (chan string, error) {
-	if !slices.Contains(v.Features, FEATURE_G2_TELEMATICS) {
-		return nil, errors.New("geofence feature requires G2 telematics")
-	}
-
-	if !slices.Contains(v.SubscriptionFeatures, FEATURE_SAFETY) {
-		return nil, errors.New("geofence feature requires Safety Plus subscription")
+	if err := v.checkAlertSupport("geofence"); err != nil {
+		return nil, err
 	}
 
 	// Validate input parameters
@@ -1524,7 +1643,7 @@ func (v *Vehicle) SetGeoFence(ctx context.Context, latitude, longitude float64, 
 	params := map[string]string{
 		"delay":      "0",
 		"vin":        v.Vin,
-		"pin":        v.client.credentials.PIN,
+		"pin":        v.client.pin(),
 		"latitude":   fmt.Sprintf("%.6f", latitude),
 		"longitude":  fmt.Sprintf("%.6f", longitude),
 		"radius":     strconv.Itoa(radius),
@@ -1550,18 +1669,14 @@ func (v *Vehicle) SetGeoFence(ctx context.Context, latitude, longitude float64, 
 //   - entryAlert: New entry alert setting
 //   - exitAlert: New exit alert setting
 func (v *Vehicle) UpdateGeoFence(ctx context.Context, fenceId string, latitude, longitude float64, radius int, name string, enabled, entryAlert, exitAlert bool) (chan string, error) {
-	if !slices.Contains(v.Features, FEATURE_G2_TELEMATICS) {
-		return nil, errors.New("geofence feature requires G2 telematics")
-	}
-
-	if !slices.Contains(v.SubscriptionFeatures, FEATURE_SAFETY) {
-		return nil, errors.New("geofence feature requires Safety Plus subscription")
+	if err := v.checkAlertSupport("geofence"); err != nil {
+		return nil, err
 	}
 
 	params := map[string]string{
 		"delay":      "0",
 		"vin":        v.Vin,
-		"pin":        v.client.credentials.PIN,
+		"pin":        v.client.pin(),
 		"fenceId":    fenceId,
 		"enabled":    strconv.FormatBool(enabled),
 		"entryAlert": strconv.FormatBool(entryAlert),
@@ -1592,18 +1707,14 @@ func (v *Vehicle) UpdateGeoFence(ctx context.Context, fenceId string, latitude, 
 // Parameters:
 //   - fenceId: ID of the geofence to delete
 func (v *Vehicle) DeleteGeoFence(ctx context.Context, fenceId string) (chan string, error) {
-	if !slices.Contains(v.Features, FEATURE_G2_TELEMATICS) {
-		return nil, errors.New("geofence feature requires G2 telematics")
-	}
-
-	if !slices.Contains(v.SubscriptionFeatures, FEATURE_SAFETY) {
-		return nil, errors.New("geofence feature requires Safety Plus subscription")
+	if err := v.checkAlertSupport("geofence"); err != nil {
+		return nil, err
 	}
 
 	params := map[string]string{
 		"delay":   "0",
 		"vin":     v.Vin,
-		"pin":     v.client.credentials.PIN,
+		"pin":     v.client.pin(),
 		"fenceId": fenceId,
 		"delete":  "true",
 	}
@@ -1616,12 +1727,8 @@ func (v *Vehicle) DeleteGeoFence(ctx context.Context, fenceId string) (chan stri
 // GetGeoFenceStatus retrieves the current status of all geofences for the vehicle.
 // This method fetches information about active geofences and their current status.
 func (v *Vehicle) GetGeoFenceStatus(ctx context.Context) error {
-	if !slices.Contains(v.Features, FEATURE_G2_TELEMATICS) {
-		return errors.New("geofence feature requires G2 telematics")
-	}
-
-	if !slices.Contains(v.SubscriptionFeatures, FEATURE_SAFETY) {
-		return errors.New("geofence feature requires Safety Plus subscription")
+	if err := v.checkAlertSupport("geofence"); err != nil {
+		return err
 	}
 
 	// This would typically make a GET request to retrieve geofence status
@@ -1637,12 +1744,8 @@ func (v *Vehicle) GetGeoFenceStatus(ctx context.Context) error {
 //   - enabled: Whether the speed fence is active
 //   - persistent: Whether to keep the setting across restarts
 func (v *Vehicle) SetSpeedFence(ctx context.Context, speedLimit int, enabled, persistent bool) (chan string, error) {
-	if !slices.Contains(v.Features, FEATURE_G2_TELEMATICS) {
-		return nil, errors.New("speed fence feature requires G2 telematics")
-	}
-
-	if !slices.Contains(v.SubscriptionFeatures, FEATURE_SAFETY) {
-		return nil, errors.New("speed fence feature requires Safety Plus subscription")
+	if err := v.checkAlertSupport("speed fence"); err != nil {
+		return nil, err
 	}
 
 	// Validate input parameters
@@ -1653,7 +1756,7 @@ func (v *Vehicle) SetSpeedFence(ctx context.Context, speedLimit int, enabled, pe
 	params := map[string]string{
 		"delay":      "0",
 		"vin":        v.Vin,
-		"pin":        v.client.credentials.PIN,
+		"pin":        v.client.pin(),
 		"speedLimit": strconv.Itoa(speedLimit),
 		"enabled":    strconv.FormatBool(enabled),
 		"persistent": strconv.FormatBool(persistent),
@@ -1672,12 +1775,8 @@ func (v *Vehicle) SetSpeedFence(ctx context.Context, speedLimit int, enabled, pe
 //   - daysOfWeek: Array of days (0=Sunday, 6=Saturday)
 //   - enabled: Whether the curfew is active
 func (v *Vehicle) SetCurfew(ctx context.Context, startTime, endTime string, daysOfWeek []int, enabled bool) (chan string, error) {
-	if !slices.Contains(v.Features, FEATURE_G2_TELEMATICS) {
-		return nil, errors.New("curfew feature requires G2 telematics")
-	}
-
-	if !slices.Contains(v.SubscriptionFeatures, FEATURE_SAFETY) {
-		return nil, errors.New("curfew feature requires Safety Plus subscription")
+	if err := v.checkAlertSupport("curfew"); err != nil {
+		return nil, err
 	}
 
 	// Validate input parameters
@@ -1701,7 +1800,7 @@ func (v *Vehicle) SetCurfew(ctx context.Context, startTime, endTime string, days
 	params := map[string]string{
 		"delay":      "0",
 		"vin":        v.Vin,
-		"pin":        v.client.credentials.PIN,
+		"pin":        v.client.pin(),
 		"startTime":  startTime,
 		"endTime":    endTime,
 		"daysOfWeek": daysStr,
@@ -1713,39 +1812,24 @@ func (v *Vehicle) SetCurfew(ctx context.Context, startTime, endTime string, days
 	return v.actuate(ctx, params, reqUrl, pollingUrl)
 }
 
-// validateSubscriptionAndSession checks if the vehicle has remote options and validates the session
-func (v *Vehicle) validateSubscriptionAndSession(ctx context.Context) error {
+// request sends an API call on behalf of this vehicle: it checks the
+// subscription, then makes sure of a live session with this vehicle selected.
+func (v *Vehicle) request(ctx context.Context, r apiRequest) (*Response, error) {
 	if !v.getRemoteOptionsStatus() {
 		v.client.logger.Error(appErrors["SUBSCRIPTION_REQUIRED"])
-		return errors.New(appErrors["SUBSCRIPTION_REQUIRED"])
+		return nil, errors.New(appErrors["SUBSCRIPTION_REQUIRED"])
 	}
-
-	if !v.client.validateSession(ctx) {
-		v.client.logger.Error("session is not valid; re-authentication required")
-		return ErrSessionExpired
-	}
-
-	return nil
+	r.session = true
+	r.vin = v.Vin
+	r.retries = maxRequestRetries
+	return v.client.do(ctx, r)
 }
 
-// ensureVehicleSelected ensures the current vehicle is selected in the client
-func (v *Vehicle) ensureVehicleSelected(ctx context.Context) {
-	if v.Vin != v.client.getCurrentVin() {
-		v.selectVehicle(ctx)
-	}
-}
-
-// fetchInto runs the shared preamble of every vehicle-scoped endpoint call —
-// subscription + session check, vehicle selection — executes the request, and
-// unmarshals the response data into out (skipped when out is nil).
+// fetchInto sends a vehicle-scoped request and unmarshals the response data into
+// out (skipped when out is nil).
 func (v *Vehicle) fetchInto(ctx context.Context, method, urlKey string, params map[string]string, j bool, out any) error {
-	if err := v.validateSubscriptionAndSession(ctx); err != nil {
-		return err
-	}
-	v.ensureVehicleSelected(ctx)
-
 	reqUrl := MOBILE_API_VERSION + apiURLs[urlKey]
-	resp, err := v.client.execute(ctx, method, reqUrl, params, j)
+	resp, err := v.request(ctx, apiRequest{method: method, url: reqUrl, params: params, asJSON: j})
 	if err != nil {
 		v.client.logger.Error("error executing request", "endpoint", urlKey, "error", err.Error())
 		return err
@@ -1791,12 +1875,17 @@ func (v *Vehicle) processClimateProfiles(cProfiles []ClimateProfile) {
 	}
 }
 
-// parseClimateData parses the climate data from the API response.
-func (v *Vehicle) parseClimateData(data string) string {
-	re1 := regexp.MustCompile(`\"`)
-	result := re1.ReplaceAllString(data, "")
-	re2 := regexp.MustCompile(`\\`)
-	result = re2.ReplaceAllString(result, `"`)
+// presetJSON returns the climate presets of a response as JSON. MySubaru sends
+// them as a string that itself contains JSON. No presets are returned as "null".
+func presetJSON(data json.RawMessage) string {
+	result := string(data)
+	var nested string
+	if err := json.Unmarshal(data, &nested); err == nil {
+		result = nested
+	}
+	if strings.TrimSpace(result) == "" {
+		return "null"
+	}
 	return result
 }
 
@@ -1975,7 +2064,7 @@ func (v *Vehicle) ValetModeStart(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay":  "0",
 		"vin":    v.Vin,
-		"pin":    v.client.credentials.PIN,
+		"pin":    v.client.pin(),
 		"action": "start",
 	}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_VALET_MODE"]
@@ -1989,7 +2078,7 @@ func (v *Vehicle) ValetModeStop(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"delay":  "0",
 		"vin":    v.Vin,
-		"pin":    v.client.credentials.PIN,
+		"pin":    v.client.pin(),
 		"action": "stop",
 	}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_VALET_MODE"]
@@ -2002,7 +2091,7 @@ func (v *Vehicle) ValetModeStop(ctx context.Context) (chan string, error) {
 func (v *Vehicle) SaveValetModeSettings(ctx context.Context, settings ValetModeSettings) (chan string, error) {
 	params := map[string]string{
 		"vin":        v.Vin,
-		"pin":        v.client.credentials.PIN,
+		"pin":        v.client.pin(),
 		"speedLimit": strconv.Itoa(settings.SpeedLimit),
 		"speedUnit":  settings.SpeedUnit,
 	}
@@ -2057,7 +2146,7 @@ func (v *Vehicle) SaveGeoFenceSettings(ctx context.Context, settings GeoFenceSet
 func (v *Vehicle) ActivateGeoFence(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"vin":    v.Vin,
-		"pin":    v.client.credentials.PIN,
+		"pin":    v.client.pin(),
 		"action": "activate",
 	}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_GEOFENCE"]
@@ -2070,7 +2159,7 @@ func (v *Vehicle) ActivateGeoFence(ctx context.Context) (chan string, error) {
 func (v *Vehicle) DeactivateGeoFence(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"vin":    v.Vin,
-		"pin":    v.client.credentials.PIN,
+		"pin":    v.client.pin(),
 		"action": "deactivate",
 	}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_GEOFENCE"]
@@ -2114,7 +2203,7 @@ func (v *Vehicle) SaveSpeedFenceSettings(ctx context.Context, settings SpeedFenc
 func (v *Vehicle) ActivateSpeedFence(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"vin":    v.Vin,
-		"pin":    v.client.credentials.PIN,
+		"pin":    v.client.pin(),
 		"action": "activate",
 	}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_SPEEDFENCE"]
@@ -2127,7 +2216,7 @@ func (v *Vehicle) ActivateSpeedFence(ctx context.Context) (chan string, error) {
 func (v *Vehicle) DeactivateSpeedFence(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"vin":    v.Vin,
-		"pin":    v.client.credentials.PIN,
+		"pin":    v.client.pin(),
 		"action": "deactivate",
 	}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_SPEEDFENCE"]
@@ -2177,7 +2266,7 @@ func (v *Vehicle) SaveCurfewSettings(ctx context.Context, settings CurfewSetting
 func (v *Vehicle) ActivateCurfew(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"vin":    v.Vin,
-		"pin":    v.client.credentials.PIN,
+		"pin":    v.client.pin(),
 		"action": "activate",
 	}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_CURFEW"]
@@ -2190,7 +2279,7 @@ func (v *Vehicle) ActivateCurfew(ctx context.Context) (chan string, error) {
 func (v *Vehicle) DeactivateCurfew(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"vin":    v.Vin,
-		"pin":    v.client.credentials.PIN,
+		"pin":    v.client.pin(),
 		"action": "deactivate",
 	}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_CURFEW"]
@@ -2229,7 +2318,7 @@ func (v *Vehicle) GetTrips(ctx context.Context) ([]Trip, error) {
 func (v *Vehicle) TripLogStart(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"vin":    v.Vin,
-		"pin":    v.client.credentials.PIN,
+		"pin":    v.client.pin(),
 		"action": "start",
 	}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_TRIPLOG_COMMAND"]
@@ -2242,7 +2331,7 @@ func (v *Vehicle) TripLogStart(ctx context.Context) (chan string, error) {
 func (v *Vehicle) TripLogStop(ctx context.Context) (chan string, error) {
 	params := map[string]string{
 		"vin":    v.Vin,
-		"pin":    v.client.credentials.PIN,
+		"pin":    v.client.pin(),
 		"action": "stop",
 	}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_TRIPLOG_COMMAND"]
@@ -2280,7 +2369,7 @@ type POI struct {
 func (v *Vehicle) SendPOI(ctx context.Context, poi POI) (chan string, error) {
 	params := map[string]string{
 		"vin":       v.Vin,
-		"pin":       v.client.credentials.PIN,
+		"pin":       v.client.pin(),
 		"name":      poi.Name,
 		"latitude":  fmt.Sprintf("%f", poi.Latitude),
 		"longitude": fmt.Sprintf("%f", poi.Longitude),

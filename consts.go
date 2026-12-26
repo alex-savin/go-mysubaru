@@ -282,6 +282,7 @@ var apiErrors = map[string]string{
 	"NACK_DOOR_NOT_CLOSED":           "NegativeAcknowledge_doorNotClosed",
 	"NACK_ENGINE_HOOD_NOT_CLOSED":    "NegativeAcknowledge_engineHoodNotClosed",
 	"NACK_FUEL_LEVEL_TOO_LOW":        "NegativeAcknowledge_fuelLevelTooLow",
+	"NACK_LOW_FUEL":                  "NegativeAcknowledge_lowFuel",
 	"NACK_IGNITION_IS_ON":            "NegativeAcknowledge_ignitionIsOn",
 	"NACK_KEY_IN_IGNITION":           "NegativeAcknowledge_keyInIgnition",
 	"NACK_MAX_RES_EXCEEDED":          "NegativeAcknowledge_maxNumRemoteEngineStartExceeded",
@@ -310,7 +311,7 @@ var wireToSymbol = func() map[string]string {
 // isKnownAPIErrorLabel reports whether a wire error label is one the client
 // recognizes (i.e. a value of apiErrors).
 func isKnownAPIErrorLabel(label string) bool {
-	_, ok := wireToSymbol[label]
+	_, ok := wireToSymbol[normalizeErrorCode(label)]
 	return ok
 }
 
@@ -324,6 +325,7 @@ var features = map[string]string{
 	"g1": "Generation #1",
 	"g2": "Generation #2",
 	"g3": "Generation #3",
+	"g4": "Generation #4",
 
 	// Safety and driver assistance
 	"BSD":      "Blind-Spot Detection",
@@ -614,9 +616,15 @@ const (
 	FEATURE_G1_TELEMATICS = "g1"
 	FEATURE_G2_TELEMATICS = "g2"
 	FEATURE_G3_TELEMATICS = "g3"
-	FEATURE_REMOTE        = "REMOTE"
-	FEATURE_SAFETY        = "SAFETY"
+	FEATURE_G4_TELEMATICS = "g4"
 	FEATURE_ACTIVE        = "ACTIVE"
+
+	// Subscription features. Newer vehicles report COMPANION and COMPANION_PLUS
+	// in place of SAFETY and REMOTE.
+	FEATURE_REMOTE         = "REMOTE"
+	FEATURE_COMPANION_PLUS = "COMPANION_PLUS"
+	FEATURE_SAFETY         = "SAFETY"
+	FEATURE_COMPANION      = "COMPANION"
 
 	// Update intervals (in seconds)
 	DEFAULT_UPDATE_INTERVAL = 7200
