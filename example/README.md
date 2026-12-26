@@ -1,6 +1,8 @@
 # MySubaru Go Client Example
 
-This directory contains a comprehensive example demonstrating all features of the MySubaru Go client library.
+This program logs in and prints the state of the first vehicle in the account. It also contains code for most other features, such as remote commands and alerts, which is commented out so that a run doesn't control the vehicle.
+
+> **Plug-in hybrids:** the example does send one command, which starts charging. Remove the `ChargeOn` call in [example.go](example.go) if you don't want that.
 
 ## Setup
 
@@ -43,9 +45,11 @@ go build -o example-app .
 ./example-app --help
 ```
 
+The device has to be registered with MySubaru first. If the example says that verification is required, register it as described under [Two-Factor Authentication](../README.md#two-factor-authentication).
+
 ## Configuration File Format
 
-The `config.yaml` file supports the following structure:
+The library's `config.FromBytes` supports the following structure. The example reads only the `mysubaru` section, and always logs as text at level INFO.
 
 ```yaml
 mysubaru:
@@ -56,7 +60,6 @@ mysubaru:
     deviceid: GENERATE-DEVICE-ID     # Unique device identifier
     devicename: Golang Integration   # Human-readable device name
   region: USA                        # Region: USA or CAN
-  auto_reconnect: true               # Auto-reconnect on connection loss
 timezone: "America/New_York"         # Timezone for logging
 logging:
   level: INFO                        # Log level: DEBUG, INFO, WARN, ERROR
@@ -66,96 +69,43 @@ logging:
 
 ## Features Demonstrated
 
-The example showcases all major MySubaru API features:
+Runs by default:
 
-### 🚗 Basic Vehicle Operations
-- Authentication and session management
-- Vehicle discovery and selection
-- Vehicle status (odometer, fuel level, location)
-- Vehicle condition (doors, windows, tires)
-- Vehicle health diagnostics
+- Authentication
+- Vehicle status (odometer, engine), condition (doors, windows, tires) and trouble codes
+- Climate presets (Subaru's, your own, quick start)
+- EV charge settings, and starting to charge (plug-in hybrids only)
 
-### 🔧 Remote Control
-- Lock/unlock doors
-- Engine start/stop
-- Horn and lights control
+Commented out in [example.go](example.go):
 
-### 🌡️ Climate Control
-- Climate presets (factory, user, quick-start)
-- Temperature and fan settings
-
-### 🛡️ Safety Features (G2 Telematics)
-- Geofencing setup and management
-- Speed fence configuration
-- Curfew scheduling
-
-### ⚡ Electric Vehicle Features
-- Charge control and scheduling
-- EV status monitoring
-
-## Error Handling
-
-The example includes comprehensive error handling for:
-- Configuration file errors
-- Authentication failures
-- Network connectivity issues
-- API rate limiting
-- Subscription requirement errors
+- Lock, unlock and horn
+- Geofence, speed fence and curfew
 
 ## Security Notes
 
 - Never commit your `config.yaml` file to version control
 - Use strong, unique passwords
-- Consider using environment variables for sensitive data in production
-- The example uses test credentials by default - update with real credentials to test actual API calls
+- The file contains your password and PIN, so make it readable only for you (`chmod 600 config.yaml`)
 
 ## Troubleshooting
 
 ### Configuration Errors
 ```
-Failed to load configuration: open config.yaml: no such file or directory
+Failed to load configuration: failed to read config file: open config.yaml: no such file or directory
 ```
 **Solution**: Copy `config.sample.yaml` to `config.yaml` and update with your credentials.
 
 ### Authentication Errors
 ```
-Failed to create client: authentication failed
+Authentication failed: ...
 ```
-**Solution**: Verify your MySubaru credentials in `config.yaml`.
+**Solution**: Verify your MySubaru credentials and region in `config.yaml`. Don't try again and again with a wrong password, because MySubaru locks the account.
 
 ### Network Errors
 ```
-Failed to get vehicles: connection timeout
+Failed to get vehicles: ...
 ```
 **Solution**: Check your internet connection and MySubaru service status.
-
-## Advanced Usage
-
-### Custom Configuration
-```go
-// Load custom config file
-cfg, err := loadConfig("production.yaml")
-if err != nil {
-    log.Fatal(err)
-}
-```
-
-### Environment Variables
-For production deployments, consider using environment variables:
-```bash
-export MYSUBARU_USERNAME="user@example.com"
-export MYSUBARU_PASSWORD="password"
-export MYSUBARU_DEVICE_ID="device-id"
-```
-
-### Logging Configuration
-Customize logging output:
-```yaml
-logging:
-  level: DEBUG
-  output: TEXT
-  source: true
-```
 
 ## Related
 
