@@ -1875,9 +1875,14 @@ func (v *Vehicle) processClimateProfiles(cProfiles []ClimateProfile) {
 	}
 }
 
-// presetJSON returns the climate presets of a response as JSON. MySubaru sends
-// them as a string that itself contains JSON. No presets are returned as "null".
+// presetJSON returns the climate presets of a response as JSON. MySubaru sends the
+// user and quick start presets as a string that contains JSON, and its own presets
+// as a list with such a string for each preset. No presets are returned as "null".
 func presetJSON(data json.RawMessage) string {
+	var presets []string
+	if err := json.Unmarshal(data, &presets); err == nil && presets != nil {
+		return "[" + strings.Join(presets, ",") + "]"
+	}
 	result := string(data)
 	var nested string
 	if err := json.Unmarshal(data, &nested); err == nil {
