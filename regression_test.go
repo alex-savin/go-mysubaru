@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -729,6 +732,46 @@ func TestErrorCodeClassification(t *testing.T) {
 		}
 		if tt.want != nil && !errors.Is(err, tt.want) {
 			t.Errorf("%s: got %v, want %v", tt.code, err, tt.want)
+		}
+	}
+}
+
+// MySubaru sends its own presets as a list of JSON strings, but the user and
+// quick start presets as one JSON string.
+func TestPresetsOfAllFormatsAreLoaded(t *testing.T) {
+	files := map[string]string{
+		apiURLs["API_G2_FETCH_RES_SUBARU_PRESETS"]: "climatePresetsSubaru.json",
+		apiURLs["API_G2_FETCH_RES_USER_PRESETS"]:   "climatePresetsUser.json",
+	}
+	backend, _, vehicles := newFakeVehicles(t, 1)
+	backend.setOverride(func(w http.ResponseWriter, _ *http.Request, path string) bool {
+		if path == apiURLs["API_G2_FETCH_RES_QUICK_START_SETTINGS"] {
+			writeData(w, "", `{"name":"Full Heat","presetType":"subaruPreset"}`)
+			return true
+		}
+		if files[path] == "" {
+			return false
+		}
+		b, err := os.ReadFile("fixtures/" + files[path])
+		if err != nil {
+			t.Error(err)
+		}
+		_, _ = w.Write(b)
+		return true
+	})
+
+	v := vehicles[0]
+	for _, load := range []func(context.Context) error{v.GetClimatePresets, v.GetClimateUserPresets, v.GetClimateQuickPresets} {
+		if err := load(context.Background()); err != nil {
+			t.Errorf("loading presets failed: %v", err)
+		}
+	}
+	for _, name := range []string{
+		"subaru_preset_auto", "subaru_preset_full_cool", "subaru_preset_full_heat",
+		"user_preset_test_user_preset_1", "quick_subaru_preset_full_heat",
+	} {
+		if _, ok := v.ClimateProfiles[name]; !ok {
+			t.Errorf("preset %s is missing, got %v", name, slices.Collect(maps.Keys(v.ClimateProfiles)))
 		}
 	}
 }
