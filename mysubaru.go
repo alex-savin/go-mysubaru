@@ -45,11 +45,13 @@ func (e PINLockedError) Error() string {
 
 // Common API errors
 var (
-	ErrInvalidCredentials   = APIError{Code: "INVALID_CREDENTIALS", Message: "Invalid username or password", Retryable: false}
-	ErrAccountLocked        = APIError{Code: "ACCOUNT_LOCKED", Message: "Account is locked", Retryable: false}
-	ErrSessionExpired       = APIError{Code: "SESSION_EXPIRED", Message: "Session has expired", Retryable: true}
-	ErrInvalidSession       = APIError{Code: "INVALID_SESSION", Message: "Session is invalid", Retryable: true}
-	ErrRateLimited          = APIError{Code: "RATE_LIMITED", Message: "Too many requests", Retryable: true}
+	ErrInvalidCredentials = APIError{Code: "INVALID_CREDENTIALS", Message: "Invalid username or password", Retryable: false}
+	ErrAccountLocked      = APIError{Code: "ACCOUNT_LOCKED", Message: "Account is locked", Retryable: false}
+	ErrSessionExpired     = APIError{Code: "SESSION_EXPIRED", Message: "Session has expired", Retryable: true}
+	ErrInvalidSession     = APIError{Code: "INVALID_SESSION", Message: "Session is invalid", Retryable: true}
+	ErrRateLimited        = APIError{Code: "RATE_LIMITED", Message: "Too many attempts, try again later", Retryable: false}
+	// ErrUnauthorized is an HTTP 401 or an HTML login page in place of JSON.
+	ErrUnauthorized         = APIError{Code: "HTTP_401", Message: "Session was rejected", Retryable: true}
 	ErrNetworkError         = APIError{Code: "NETWORK_ERROR", Message: "Network communication failed", Retryable: true}
 	ErrSubscriptionRequired = APIError{Code: "SUBSCRIPTION_REQUIRED", Message: "Required subscription not active", Retryable: false}
 	ErrNoVehicles           = APIError{Code: "NO_VEHICLES", Message: "No vehicles found on account", Retryable: false}
@@ -57,6 +59,11 @@ var (
 	ErrStolenVehicle        = APIError{Code: "STOLEN_VEHICLE", Message: "Vehicle is reported as stolen", Retryable: false}
 	ErrInvalidPIN           = APIError{Code: "INVALID_PIN", Message: "Invalid PIN code", Retryable: false}
 	ErrServiceInProgress    = APIError{Code: "SERVICE_IN_PROGRESS", Message: "Another service request is already in progress", Retryable: true}
+	ErrPasswordWarning      = APIError{Code: "PASSWORD_WARNING", Message: "Invalid password; the account will be locked after more failed attempts", Retryable: false}
+	ErrInvalidAccount       = APIError{Code: "INVALID_ACCOUNT", Message: "Account not found or invalid", Retryable: false}
+	ErrCommandTimeout       = APIError{Code: "TIMEFRAME_PASSED", Message: "The vehicle did not respond in time", Retryable: false}
+	ErrCommandCancelled     = APIError{Code: "COMMAND_CANCELLED", Message: "The command was cancelled", Retryable: false}
+	ErrCommandFailed        = APIError{Code: "COMMAND_FAILED", Message: "The vehicle did not carry out the command", Retryable: false}
 	ErrTokenGenFailed       = APIError{Code: "TOKEN_GEN_FAILED", Message: "JWT token generation failed", Retryable: true}
 )
 
@@ -115,19 +122,50 @@ func IsSessionError(err error) bool {
 	case apiErrors["API_ERROR_INVALID_TOKEN"],
 		apiErrors["API_ERROR_INVALID_SESSION"],
 		apiErrors["API_ERROR_NO_SESSION_ID"],
-		ErrSessionExpired.Code:
+		ErrSessionExpired.Code,
+		ErrUnauthorized.Code:
 		return true
 	default:
 		return false
 	}
 }
 
+// IsCredentialsError reports whether err means that the backend refused the
+// account or password. Logging in again with the same credentials cannot help
+// and may lock the account.
+func IsCredentialsError(err error) bool {
+	var apiErr APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.Code {
+	case ErrInvalidCredentials.Code, ErrAccountLocked.Code, ErrPasswordWarning.Code,
+		ErrInvalidAccount.Code, ErrRateLimited.Code:
+		return true
+	default:
+		return false
+	}
+}
+
+const nackPrefix = "NegativeAcknowledge"
+
+// normalizeErrorCode maps the spelling variants of an error code to the one in
+// apiErrors: vehicle rejections arrive as "NegativeAcknowledge_x" or
+// "NegativeAcknowledge:x".
+func normalizeErrorCode(code string) string {
+	if rest, ok := strings.CutPrefix(code, nackPrefix+":"); ok {
+		return nackPrefix + "_" + rest
+	}
+	return code
+}
+
 // ParseAPIError converts an error code string to the appropriate error type
 func ParseAPIError(errorCode string) error {
+	errorCode = normalizeErrorCode(errorCode)
 	switch errorCode {
 	// Session/Authentication errors
 	case apiErrors["API_ERROR_INVALID_TOKEN"]:
-		// Retryable, and the Code is preserved so executeWithRetry recognizes it
+		// Retryable, and the Code is preserved so withRetry recognizes it
 		// and re-authenticates before retrying.
 		return APIError{Code: apiErrors["API_ERROR_INVALID_TOKEN"], Message: "Session token is invalid", Retryable: true}
 	case apiErrors["API_ERROR_INVALID_CREDENTIALS"]:
@@ -142,6 +180,10 @@ func ParseAPIError(errorCode string) error {
 		return ErrTokenGenFailed
 	case apiErrors["API_ERROR_TOO_MANY_ATTEMPTS"]:
 		return ErrRateLimited
+	case apiErrors["API_ERROR_PASSWORD_WARNING"]:
+		return ErrPasswordWarning
+	case apiErrors["API_ERROR_INVALID_ACCOUNT"], apiErrors["API_ERROR_NO_ACCOUNT"]:
+		return ErrInvalidAccount
 
 	// Vehicle errors
 	case apiErrors["API_ERROR_NO_VEHICLES"]:
@@ -170,7 +212,7 @@ func ParseAPIError(errorCode string) error {
 		return ErrDoorAjar
 	case apiErrors["NACK_ENGINE_HOOD_NOT_CLOSED"]:
 		return ErrEngineHoodOpen
-	case apiErrors["NACK_FUEL_LEVEL_TOO_LOW"]:
+	case apiErrors["NACK_FUEL_LEVEL_TOO_LOW"], apiErrors["NACK_LOW_FUEL"]:
 		return ErrFuelLevelLow
 	case apiErrors["NACK_IGNITION_IS_ON"]:
 		return ErrIgnitionOn
@@ -198,6 +240,13 @@ func ParseAPIError(errorCode string) error {
 		return ErrDeviceNotAuth
 
 	default:
+		if reason, ok := strings.CutPrefix(errorCode, nackPrefix); ok {
+			reason = strings.TrimLeft(reason, "_: ")
+			return NegativeAckError{Code: errorCode, Message: "Vehicle rejected the command: " + reason}
+		}
+		if strings.HasPrefix(errorCode, "TimeframePassed") {
+			return ErrCommandTimeout
+		}
 		// Unknown server-side error codes are treated as retryable, matching the
 		// transport's historical behavior (transient failures should be retried).
 		return APIError{Code: errorCode, Message: "Unknown API error: " + errorCode, Retryable: true}
@@ -242,6 +291,7 @@ var apiErrorMessages = map[string]string{
 	"NACK_DOOR_NOT_CLOSED":           "A door is not closed",
 	"NACK_ENGINE_HOOD_NOT_CLOSED":    "Engine hood is open",
 	"NACK_FUEL_LEVEL_TOO_LOW":        "Fuel level is too low",
+	"NACK_LOW_FUEL":                  "Fuel level is too low",
 	"NACK_IGNITION_IS_ON":            "Ignition is on",
 	"NACK_KEY_IN_IGNITION":           "Key is in ignition",
 	"NACK_MAX_RES_EXCEEDED":          "Maximum remote engine start time (20 min) exceeded",
@@ -278,7 +328,7 @@ func (r *Response) parse(b []byte, logger *slog.Logger) (*Response, error) {
 
 // getAPIErrorMessage looks up the error message for a given API error code.
 func getAPIErrorMessage(errorCode string) string {
-	if symbol, ok := wireToSymbol[errorCode]; ok {
+	if symbol, ok := wireToSymbol[normalizeErrorCode(errorCode)]; ok {
 		return apiErrorMessages[symbol]
 	}
 	return ""
@@ -590,6 +640,7 @@ type ServiceRequest struct {
 	RemoteServiceState string          `json:"remoteServiceState"`         // started | finished | stopping
 	SubState           string          `json:"subState,omitempty"`         // null
 	ErrorCode          string          `json:"errorCode,omitempty"`        // null:null
+	ErrorDescription   string          `json:"errorDescription,omitempty"` // null
 	Result             json.RawMessage `json:"result,omitempty"`           // struct
 	UpdateTime         UnixTime        `json:"updateTime,omitempty"`       // timestamp // is empty if the request is started
 }
@@ -648,7 +699,13 @@ func (u *UnixTime) UnmarshalJSON(b []byte) error {
 	if err != nil {
 		return err
 	}
-	u.Time = time.Unix(timestamp, 0)
+	// The API reports milliseconds; accept seconds as well, which stay below this
+	// limit for a few thousand years.
+	if timestamp >= 100_000_000_000 {
+		u.Time = time.UnixMilli(timestamp)
+	} else {
+		u.Time = time.Unix(timestamp, 0)
+	}
 	return nil
 }
 

@@ -218,11 +218,11 @@ func main() {
 
 		// Get EV charge settings
 		fmt.Println("🔋 Getting EV charge settings...")
-		err = vehicle.GetEVChargeSettings(ctx)
+		settings, err := vehicle.FetchEVChargeSettings(ctx)
 		if err != nil {
 			log.Printf("Failed to get EV settings: %v", err)
 		} else {
-			fmt.Printf("✅ EV settings retrieved\n")
+			fmt.Printf("✅ EV settings: %s\n", settings)
 		}
 
 		// Start charging

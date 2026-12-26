@@ -230,7 +230,9 @@ allows cancellation.
 
 #### Remote Commands
 
-All remote commands return `(chan string, error)`. The channel receives status updates as the command progresses.
+All remote commands return `(chan string, error)`. The channel receives status updates as the command progresses. The last one is always `finished` (the vehicle confirmed the command) or `error`; then the channel is closed. After `error`, `vehicle.LastCommandError()` tells why, for example `mysubaru.ErrDoorNotClosed`.
+
+A command is sent only once: after a network error the vehicle may still have received it, so check its state before sending it again. After a rejected PIN, further commands are refused until `client.UpdatePIN(pin)` is called, because repeated attempts lock the PIN.
 
 ```go
 // Lock/Unlock
@@ -481,7 +483,7 @@ The library provides typed errors for common API failures:
 ```go
 import "errors"
 
-_, err, _ := client.Authenticate(ctx)
+_, _, err := client.Authenticate(ctx)
 if err != nil {
     var apiErr mysubaru.APIError
     if errors.As(err, &apiErr) {
@@ -491,15 +493,15 @@ if err != nil {
         case "ACCOUNT_LOCKED":
             log.Fatal("Account is locked, contact Subaru support")
         case "RATE_LIMITED":
-            log.Println("Too many requests, retrying...")
-            // Retry logic
+            log.Println("Too many attempts, wait before trying again")
         }
     }
 }
 
 // Check if error is retryable
 if mysubaru.IsRetryableError(err) {
-    // Safe to retry
+    // The failure may be temporary. Don't repeat remote commands blindly, though:
+    // the vehicle may have received the first one.
 }
 ```
 

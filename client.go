@@ -5,11 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"regexp"
 	"slices"
-	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,8 +21,8 @@ import (
 // before authentication can succeed. Callers can detect it with errors.Is.
 var ErrDeviceNotRegistered = errors.New("device is not registered")
 
-// apiVersionRetryLimit caps how many times the client auto-increments the API
-// version in response to HTTP 404s before giving up (mirrors subarulink).
+// apiVersionRetryLimit is how many versions ahead of the current one are probed
+// when an endpoint returns HTTP 404.
 const apiVersionRetryLimit = 5
 
 // requestTimeout bounds each individual HTTP attempt (the caller's context can
@@ -31,7 +30,7 @@ const apiVersionRetryLimit = 5
 const requestTimeout = 30 * time.Second
 
 // sessionValidityWindow is how long a session is trusted after the last
-// successful API response before validateSession makes a real round-trip.
+// successful API response before ensureLogin makes a real round-trip.
 // The backend expires idle sessions after 5 minutes; 4 leaves a safety margin.
 const sessionValidityWindow = 4 * time.Minute
 
@@ -48,23 +47,27 @@ type Client struct {
 	httpClient  *resty.Client
 	country     string // USA | CA
 	// stateMu guards session state mutated by auth/re-auth on background
-	// goroutines while pollers/commands read it: contactMethods, currentVin,
-	// listOfVins. It is distinct from reqMu (the request-serialization mutex),
-	// and is never acquired while that mutex is held (and vice-versa).
+	// goroutines while pollers/commands read it. It is a leaf lock: no other lock
+	// is acquired while it is held.
 	stateMu        sync.RWMutex
 	contactMethods dataMap // List of contact methods for 2FA
-	currentVin     string
+	currentVin     string  // default vehicle (first on the account)
+	selectedVin    string  // vehicle selected in the backend session; "" = unknown
 	listOfVins     []string
+	// loginBlockedErr is returned instead of logging in until loginBlockedUntil,
+	// after the backend rejected the credentials.
+	loginBlockedErr   error
+	loginBlockedUntil time.Time
 	// Liveness/auth flags are written from both inside and outside the request
 	// lock, so they are atomic to stay race-free without lock-ordering concerns.
 	isAuthenticated atomic.Bool
 	isRegistered    atomic.Bool
 	isAlive         atomic.Bool
-	// apiVer holds the current API version prefix (e.g. "/g2v33"), auto-bumped on
-	// 404. apiBumps counts bumps against apiVersionRetryLimit. Both atomic so the
-	// request path reads them without taking a lock.
+	// apiVer holds the current API version prefix (e.g. "/g2v33"), advanced when
+	// Subaru retires a version. versionProbes (guarded by reqMu) remembers paths
+	// that returned 404 on every version, and until when not to probe them again.
 	apiVer         atomic.Pointer[string]
-	apiBumps       atomic.Int32
+	versionProbes  map[string]time.Time
 	updateInterval int // seconds, DEFAULT_UPDATE_INTERVAL
 	fetchInterval  int // seconds, DEFAULT_FETCH_INTERVAL
 	logger         *slog.Logger
@@ -72,15 +75,28 @@ type Client struct {
 	// baseURL is the resolved API host: the config override when set, otherwise
 	// the regional default from mobileAPIServer.
 	baseURL string
+	// loginAt is the unix time of the last login; needsLogin is set once the
+	// backend rejected the session.
+	loginAt    atomic.Int64
+	needsLogin atomic.Bool
+	// pinRejected blocks further remote commands after an invalid PIN, because
+	// repeated attempts lock the PIN.
+	pinRejected atomic.Bool
+	// retryDelay is the first retry delay (doubled each time); commandPollDelay
+	// is the interval between remote command status checks.
+	retryDelay       time.Duration
+	commandPollDelay time.Duration
 	// lastValidated holds the unix time of the last proof the session is alive
-	// (any successful API response). validateSession uses it to skip redundant
-	// validate+select round-trips within sessionValidityWindow.
+	// (any successful API response). ensureLogin uses it to skip redundant
+	// round-trips within sessionValidityWindow.
 	lastValidated atomic.Int64
-	// reqMu serializes all HTTP requests. The MySubaru backend is a stateful,
-	// cookie-scoped session (the selected vehicle is server-side session state),
-	// so requests are deliberately one-at-a-time. It also guards httpClient,
-	// which resetSession swaps for a fresh cookie jar.
-	reqMu sync.RWMutex
+	// sessMu makes "validate session, select vehicle, send request" one atomic
+	// step, because the selected vehicle is server-side session state shared by
+	// all callers. Lock order: sessMu, reqMu, stateMu.
+	sessMu sync.Mutex
+	// reqMu serializes all HTTP requests and guards httpClient, which
+	// clearSession swaps for one with a fresh cookie jar.
+	reqMu sync.Mutex
 }
 
 // session-state accessors (guarded by stateMu) ------------------------------
@@ -95,6 +111,38 @@ func (c *Client) setCurrentVin(vin string) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	c.currentVin = vin
+}
+
+func (c *Client) getSelectedVin() string {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.selectedVin
+}
+
+func (c *Client) setSelectedVin(vin string) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	c.selectedVin = vin
+}
+
+// pin returns the PIN used for remote commands.
+func (c *Client) pin() string {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	return c.credentials.PIN
+}
+
+// UpdatePIN replaces the PIN used for remote commands and lifts the block that
+// a previously rejected PIN put on them.
+func (c *Client) UpdatePIN(pin string) error {
+	if err := ValidatePIN(pin); err != nil {
+		return err
+	}
+	c.stateMu.Lock()
+	c.credentials.PIN = pin
+	c.stateMu.Unlock()
+	c.pinRejected.Store(false)
+	return nil
 }
 
 func (c *Client) getVins() []string {
@@ -133,15 +181,6 @@ func (c *Client) setContactMethodsData(dm dataMap) {
 	c.contactMethods = dm
 }
 
-// httpC returns the current resty client under the request lock. resetSession
-// can swap the pointer, so callers that use it outside executeOnce must capture
-// it through this accessor to avoid racing that swap.
-func (c *Client) httpC() *resty.Client {
-	c.reqMu.RLock()
-	defer c.reqMu.RUnlock()
-	return c.httpClient
-}
-
 // getAPIVersion returns the current API version prefix, falling back to the
 // package default when unset (e.g. a Client built without New, as in tests).
 func (c *Client) getAPIVersion() string {
@@ -161,31 +200,9 @@ func (c *Client) applyAPIVersion(url string) string {
 	return url
 }
 
-// bumpAPIVersion increments the trailing number of the current API version
-// (e.g. /g2v33 -> /g2v34) after a 404, persisting it for subsequent requests.
-// Returns false once apiVersionRetryLimit is reached so the caller stops.
-func (c *Client) bumpAPIVersion() bool {
-	if c.apiBumps.Load() >= apiVersionRetryLimit {
-		return false
-	}
-	cur := c.getAPIVersion()
-	m := apiVersionNumRe.FindString(cur)
-	if m == "" {
-		return false
-	}
-	n, err := strconv.Atoi(m)
-	if err != nil {
-		return false
-	}
-	next := cur[:len(cur)-len(m)] + strconv.Itoa(n+1)
-	c.apiVer.Store(&next)
-	c.apiBumps.Add(1)
-	return true
-}
-
 // newHTTPClient builds a resty client with the client's base URL and the
 // mobile-app headers for its country. Used both at construction and when
-// resetSession needs a fresh cookie jar.
+// clearSession needs a fresh cookie jar.
 func (c *Client) newHTTPClient() *resty.Client {
 	httpClient := resty.New()
 	httpClient.
@@ -213,8 +230,11 @@ func New(config *config.Config) (*Client, error) {
 		country:        config.MySubaru.Region,
 		updateInterval: DEFAULT_UPDATE_INTERVAL,
 		fetchInterval:  DEFAULT_FETCH_INTERVAL,
-		logger:         config.Logger,
-		metrics:        metrics,
+
+		retryDelay:       time.Second,
+		commandPollDelay: ServiceRequestPollDelay,
+		logger:           config.Logger,
+		metrics:          metrics,
 	}
 	client.baseURL = config.MySubaru.BaseURL
 	if client.baseURL == "" {
@@ -229,138 +249,15 @@ func New(config *config.Config) (*Client, error) {
 	return client, nil
 }
 
-// auth authenticates the client with the MySubaru API using the provided credentials.
-func (c *Client) auth(ctx context.Context) (bool, error) {
-	params := map[string]string{
-		"env":           "cloudprod",
-		"deviceType":    "android",
-		"loginUsername": c.credentials.Username,
-		"password":      c.credentials.Password,
-		"deviceId":      c.credentials.DeviceID,
-		"passwordToken": "",
-		"selectedVin":   "",
-		"pushToken":     ""}
-	reqURL := MOBILE_API_VERSION + apiURLs["API_LOGIN"]
-	resp, err := c.execute(ctx, POST, reqURL, params, false)
-	if err != nil {
-		c.logger.Error("error while executing auth request", "request", "auth", "error", err.Error())
-		return false, fmt.Errorf("error while executing auth request: %w", err)
-	}
-	c.logger.Debug("http request output", "request", "auth", "body", resp)
-
-	var sd SessionData
-	err = json.Unmarshal(resp.Data, &sd)
-	if err != nil {
-		c.logger.Error("error while parsing json", "request", "auth", "error", err.Error())
-		return false, fmt.Errorf("failed to parse auth response: %w", err)
-	}
-
-	if !sd.DeviceRegistered {
-		err := c.getContactMethods(ctx)
-		if err != nil {
-			c.logger.Error("error while getting contact methods", "request", "auth", "error", err.Error())
-			return false, errors.New("error while getting contact methods: " + err.Error())
-		}
-
-		c.logger.Error("device is not registered", "request", "auth", "deviceId", c.credentials.DeviceID)
-		return false, fmt.Errorf("%w: %s", ErrDeviceNotRegistered, c.credentials.DeviceID)
-	}
-
-	if sd.DeviceRegistered && sd.RegisteredDevicePermanent {
-		c.isAuthenticated.Store(true)
-		c.isRegistered.Store(true)
-		c.isAlive.Store(true)
-	}
-	c.logger.Debug("MySubaru API client authenticated")
-
-	if len(sd.Vehicles) > 0 {
-		vins := make([]string, 0, len(sd.Vehicles))
-		for _, vehicle := range sd.Vehicles {
-			vins = append(vins, vehicle.Vin)
-		}
-		c.setVins(vins) // replaces (not appends) so re-auth doesn't duplicate VINs
-	} else {
-		errNoVehicles := errors.New("there are no vehicles associated with the account")
-		c.logger.Error("there are no vehicles associated with the account", "request", "auth", "error", errNoVehicles.Error())
-		return false, errNoVehicles
-	}
-	return true, nil
-}
-
-// resetSession clears the current session by removing cookies and resetting session state.
-// This is useful when the API returns errors like VEHICLESETUPERROR that indicate
-// a stale or corrupted session state on the Subaru backend.
-func (c *Client) resetSession() {
-	c.logger.Warn("resetting session - clearing cookies and session state")
-	// Create a new HTTP client to clear all cookies
-	c.httpClient = c.newHTTPClient()
-	c.isAlive.Store(false)
-	c.lastValidated.Store(0)
-}
-
-// SelectVehicle selects a vehicle by its VIN. If no VIN is provided, it uses the current VIN.
-func (c *Client) SelectVehicle(ctx context.Context, vin string) (*VehicleData, error) {
-	if vin == "" {
-		vin = c.getCurrentVin()
-	}
-	if err := ValidateVIN(vin); err != nil {
-		return nil, err
-	}
-
-	params := map[string]string{
-		"vin": vin,
-		"_":   timestamp()}
-	reqURL := MOBILE_API_VERSION + apiURLs["API_SELECT_VEHICLE"]
-	resp, err := c.execute(ctx, GET, reqURL, params, false)
-	if err != nil {
-		c.logger.Error("error while executing SelectVehicle request", "request", "SelectVehicle", "error", err.Error())
-		return nil, fmt.Errorf("error while executing SelectVehicle request: %w", err)
-	}
-
-	var vd VehicleData
-	err = json.Unmarshal(resp.Data, &vd)
-	if err != nil {
-		c.logger.Error("error while parsing json", "request", "SelectVehicle", "error", err.Error())
-		return nil, fmt.Errorf("error while parsing vehicle selection response: %w", err)
-	}
-	return &vd, nil
-}
-
-// GetVehicles retrieves a list of vehicles associated with the client's account.
-func (c *Client) GetVehicles(ctx context.Context) ([]*Vehicle, error) {
-	var vehicles []*Vehicle
-	for _, vin := range c.getVins() {
-		vehicle, err := c.GetVehicleByVin(ctx, vin)
-		if err != nil {
-			c.logger.Error("cannot get vehicle data", "request", "GetVehicles", "error", err.Error())
-			return nil, fmt.Errorf("cannot get vehicle data: %w", err)
-		}
-		vehicles = append(vehicles, vehicle)
-	}
-	return vehicles, nil
-}
-
 // GetVehicleByVin retrieves a vehicle by its VIN from the client's list of vehicles.
 func (c *Client) GetVehicleByVin(ctx context.Context, vin string) (*Vehicle, error) {
 	var vehicle *Vehicle
 	if c.hasVin(vin) {
-		params := map[string]string{
-			"vin": vin,
-			"_":   timestamp()}
-		reqURL := MOBILE_API_VERSION + apiURLs["API_SELECT_VEHICLE"]
-		resp, err := c.execute(ctx, GET, reqURL, params, false)
+		vd, err := c.fetchVehicleData(ctx, vin)
 		if err != nil {
-			c.logger.Error("error while executing GetVehicleByVin request", "request", "GetVehicleByVin", "error", err.Error())
+			c.logger.Error("error while fetching vehicle", "request", "GetVehicleByVin", "error", err.Error())
 			return nil, fmt.Errorf("error while executing GetVehicleByVin request: %w", err)
 		}
-
-		var vd VehicleData
-		err = json.Unmarshal(resp.Data, &vd)
-		if err != nil {
-			c.logger.Error("error while parsing json", "request", "GetVehicleByVin", "error", err.Error())
-			return nil, fmt.Errorf("failed to parse GetVehicleByVin response: %w", err)
-		}
-		// c.logger.Debug("http request output", "request", "GetVehicleByVin", "body", resp)
 
 		vehicle = &Vehicle{
 			Vin:                  vin,
@@ -378,6 +275,7 @@ func (c *Client) GetVehicleByVin(ctx context.Context, vin string) (*Vehicle, err
 			LicensePlateState:    vd.LicensePlateState,
 			Features:             vd.Features,
 			SubscriptionFeatures: vd.SubscriptionFeatures,
+			SubscriptionStatus:   vd.SubscriptionStatus,
 			client:               c,
 		}
 		vehicle.Doors = make(map[string]Door)
@@ -416,39 +314,6 @@ func (c *Client) GetVehicleByVin(ctx context.Context, vin string) (*Vehicle, err
 	return nil, errors.New("vin code is not in the list of the available vin codes")
 }
 
-func (c *Client) RefreshVehicles(ctx context.Context) error {
-	params := map[string]string{}
-	reqURL := MOBILE_API_VERSION + apiURLs["API_REFRESH_VEHICLES"]
-	resp, err := c.execute(ctx, GET, reqURL, params, false)
-	if err != nil {
-		c.logger.Error("error while executing RefreshVehicles request", "request", "RefreshVehicles", "error", err.Error())
-		return fmt.Errorf("RefreshVehicles request failed: %w", err)
-	}
-	c.logger.Debug("http request output", "request", "RefreshVehicles", "body", resp)
-
-	var sd SessionData
-	err = json.Unmarshal(resp.Data, &sd)
-	if err != nil {
-		c.logger.Error("error while parsing json", "request", "RefreshVehicles", "error", err.Error())
-		return fmt.Errorf("failed to parse RefreshVehicles response: %w", err)
-	}
-
-	// Update client state
-	if sd.DeviceRegistered && sd.RegisteredDevicePermanent {
-		c.isAuthenticated.Store(true)
-		c.isRegistered.Store(true)
-		c.isAlive.Store(true)
-	}
-	vins := make([]string, 0, len(sd.Vehicles))
-	for _, vehicle := range sd.Vehicles {
-		vins = append(vins, vehicle.Vin)
-	}
-	c.setVins(vins)
-
-	c.logger.Info("vehicles refreshed successfully", "count", len(vins))
-	return nil
-}
-
 // RequestAuthCode requests an authentication code for two-factor authentication (2FA).
 // (?!^).(?=.*@)
 // (?!^): This is a negative lookbehind assertion. It ensures that the matched character is not at the beginning of the string.
@@ -470,7 +335,7 @@ func (c *Client) RequestAuthCode(ctx context.Context, email string) error {
 		"contactMethod":      email,
 		"languagePreference": "EN"}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_2FA_SEND_VERIFICATION"]
-	resp, err := c.execute(ctx, POST, reqUrl, params, false)
+	resp, err := c.executeOnce(ctx, apiRequest{method: POST, url: reqUrl, params: params})
 	if err != nil {
 		c.logger.Error("error while executing RequestAuthCode request", "request", "RequestAuthCode", "error", err.Error())
 		return fmt.Errorf("error while executing RequestAuthCode request: %w", err)
@@ -497,24 +362,29 @@ func (c *Client) SubmitAuthCode(ctx context.Context, code string, permanent bool
 	}
 
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_2FA_AUTH_VERIFY"]
-	resp, err := c.execute(ctx, POST, reqUrl, params, false)
+	resp, err := c.executeOnce(ctx, apiRequest{method: POST, url: reqUrl, params: params})
 	if err != nil {
 		c.logger.Error("error while executing SubmitAuthCode request", "request", "SubmitAuthCode", "error", err.Error())
 		return fmt.Errorf("error while executing SubmitAuthCode request: %w", err)
 	}
 	c.logger.Debug("http request output", "request", "SubmitAuthCode", "body", resp)
 
-	// Device registration does not always immediately take effect
-	select {
-	case <-time.After(3 * time.Second):
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-
-	// Reauthenticate after submitting the code
-	if ok, err := c.auth(ctx); !ok {
-		c.logger.Error("error while executing auth request", "request", "auth", "error", err.Error())
-		return fmt.Errorf("error while executing auth request: %w", err)
+	// Device registration does not always take effect immediately. The login
+	// reuses the current session, because a device that is not remembered
+	// permanently is registered for this session only.
+	for attempt := 1; ; attempt++ {
+		if err := sleepCtx(ctx, 3*c.retryDelay); err != nil {
+			return err
+		}
+		c.sessMu.Lock()
+		err := c.auth(ctx)
+		c.sessMu.Unlock()
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, ErrDeviceNotRegistered) || attempt == 5 {
+			return fmt.Errorf("error while executing auth request: %w", err)
+		}
 	}
 
 	return nil
@@ -525,7 +395,7 @@ func (c *Client) SubmitAuthCode(ctx context.Context, code string, permanent bool
 func (c *Client) getContactMethods(ctx context.Context) error {
 	params := map[string]string{}
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_2FA_CONTACT"]
-	resp, err := c.execute(ctx, POST, reqUrl, params, false)
+	resp, err := c.executeOnce(ctx, apiRequest{method: POST, url: reqUrl, params: params})
 	if err != nil {
 		c.logger.Error("error while executing getContactMethods request", "request", "getContactMethods", "error", err.Error())
 		return fmt.Errorf("error while executing getContactMethods request: %w", err)
@@ -544,351 +414,6 @@ func (c *Client) getContactMethods(ctx context.Context) error {
 	return nil
 }
 
-// RemoteUnlock unlocks the vehicle remotely.
-func (c *Client) RemoteUnlock(ctx context.Context, vin string) error {
-	if !c.hasVin(vin) {
-		return errors.New("VIN not in list")
-	}
-
-	if !c.validateSession(ctx) {
-		return errors.New("session is not valid")
-	}
-
-	vData, err := c.SelectVehicle(ctx, vin)
-	if err != nil {
-		return fmt.Errorf("failed to select vehicle: %w", err)
-	}
-
-	if !slices.Contains(vData.SubscriptionFeatures, FEATURE_REMOTE) {
-		return errors.New(appErrors["SUBSCRIPTION_REQUIRED"])
-	}
-	reqURL := MOBILE_API_VERSION + apiURLs["API_UNLOCK"]
-	params := map[string]string{"vin": vin}
-	resp, err := c.execute(ctx, POST, reqURL, params, false)
-	if err != nil {
-		return fmt.Errorf("RemoteUnlock request failed: %w", err)
-	}
-	if !resp.Success {
-		return errors.New("RemoteUnlock failed")
-	}
-	c.logger.Info("Vehicle unlocked successfully", "vin", vin)
-	return nil
-}
-
-// execute executes an HTTP request based on the method, URL, and parameters provided.
-func (c *Client) execute(ctx context.Context, method string, url string, params map[string]string, j bool) (*Response, error) {
-	return c.executeWithRetry(ctx, method, url, params, j, 3)
-}
-
-// executeWithRetry executes an HTTP request with retry logic
-func (c *Client) executeWithRetry(ctx context.Context, method string, url string, params map[string]string, j bool, maxRetries int) (*Response, error) {
-	var lastErr error
-
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if attempt > 0 {
-			// Record retry attempt
-			c.metrics.RecordRetry(url, attempt)
-
-			// Exponential backoff: wait 1s, 2s, 4s, etc.
-			waitTime := time.Duration(1<<uint(attempt-1)) * time.Second
-			if waitTime > 30*time.Second {
-				waitTime = 30 * time.Second
-			}
-			c.logger.Debug("retrying request after backoff", "attempt", attempt, "wait", waitTime)
-			select {
-			case <-time.After(waitTime):
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-
-		resp, err := c.executeOnce(ctx, method, url, params, j)
-		if err == nil {
-			return resp, nil
-		}
-
-		lastErr = err
-
-		// Don't retry when the caller's context is gone or on non-retryable errors
-		if ctx.Err() != nil || !IsRetryableError(err) {
-			break
-		}
-
-		// Handle InvalidToken by re-authenticating before retry
-		var apiErr APIError
-		if errors.As(err, &apiErr) && apiErr.Code == apiErrors["API_ERROR_INVALID_TOKEN"] {
-			c.logger.Info("InvalidToken error detected, attempting re-authentication before retry")
-			if !c.reauthenticateAndSelect(ctx) {
-				c.logger.Error("re-authentication failed during retry")
-				break
-			}
-		}
-
-		c.logger.Debug("request failed, will retry", "attempt", attempt+1, "maxRetries", maxRetries, "error", err.Error())
-	}
-
-	return nil, lastErr
-}
-
-// executeOnce performs a single HTTP request attempt
-// sendRequest executes the HTTP request based on method type.
-func (c *Client) sendRequest(req *resty.Request, method, url string, params map[string]string, j bool) (*resty.Response, error) {
-	switch method {
-	case GET:
-		req.SetQueryParams(params)
-		return req.Get(url)
-	case POST:
-		if j {
-			req.SetBody(params)
-		} else {
-			req.SetFormData(params)
-		}
-		return req.Post(url)
-	default:
-		return nil, errors.New("unsupported HTTP method: " + method)
-	}
-}
-
-// handleAPIError logs error response details if available.
-func (c *Client) handleAPIError(r *Response) {
-	if r.DataName != "errorResponse" {
-		return
-	}
-	var er ErrorResponse
-	if jsonErr := json.Unmarshal(r.Data, &er); jsonErr != nil {
-		c.logger.Error("error parsing error response", "error", jsonErr.Error())
-		return
-	}
-	// apiErrors maps symbolic names to wire labels, so the incoming label must be
-	// matched against the map values (via the wireToSymbol reverse index). Known
-	// errors are routinely handled/retried by the caller (e.g. InvalidToken
-	// triggers re-auth), so keep them at debug; the retry layer logs a real error
-	// if recovery ultimately fails.
-	if isKnownAPIErrorLabel(er.ErrorLabel) {
-		c.logger.Debug("known API error", "label", er.ErrorLabel, "description", er.ErrorDescription)
-	} else {
-		c.logger.Warn("unknown API error", "label", er.ErrorLabel, "description", er.ErrorDescription)
-	}
-}
-
-// handleVehicleSetupError handles the VEHICLESETUPERROR case and returns response/error accordingly.
-func (c *Client) handleVehicleSetupError(r *Response, method, url string, duration time.Duration) (*Response, error) {
-	// With vehicle data: treat as success (user needs to complete setup but data is functional)
-	if r.DataName == "vehicle" {
-		c.logger.Debug("VEHICLESETUPERROR received but vehicle data is present; treating as success",
-			"errorCode", r.ErrorCode, "dataName", r.DataName)
-		c.metrics.RecordRequest(method, url, duration, true)
-		c.isAlive.Store(true)
-		return r, nil
-	}
-	// Without vehicle data: reset session and allow retry
-	c.logger.Warn("VEHICLESETUPERROR received without vehicle data; resetting session",
-		"errorCode", r.ErrorCode, "dataName", r.DataName)
-	c.resetSession()
-	c.metrics.RecordRequest(method, url, duration, false)
-	return nil, APIError{Code: r.ErrorCode, Message: "VEHICLESETUPERROR: session reset, please retry", Retryable: true}
-}
-
-func (c *Client) executeOnce(ctx context.Context, method string, url string, params map[string]string, j bool) (*Response, error) {
-	start := time.Now()
-
-	c.reqMu.Lock()
-	defer c.reqMu.Unlock()
-
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
-
-	// Subaru retires old API versions with a 404. Send against the client's
-	// current version, and on a 404 bump the version and retry in-place so the
-	// client follows version transitions without code changes.
-	var resp *resty.Response
-	var err error
-	for {
-		versionedURL := c.applyAPIVersion(url)
-		req := c.httpClient.R().SetContext(ctx)
-		resp, err = c.sendRequest(req, method, versionedURL, params, j)
-		if err == nil && resp.StatusCode() == 404 {
-			prev := c.getAPIVersion()
-			if c.bumpAPIVersion() {
-				_ = resp.Body.Close()
-				c.logger.Warn("API version returned 404; bumping and retrying",
-					"url", versionedURL, "from", prev, "to", c.getAPIVersion())
-				continue
-			}
-		}
-		break
-	}
-	if err != nil {
-		c.metrics.RecordRequest(method, url, time.Since(start), false)
-		c.metrics.RecordError("network_error")
-		c.logger.Error("error while executing HTTP request", "method", method, "url", url, "error", err.Error())
-		return nil, ErrNetworkError
-	}
-
-	resBytes, err := io.ReadAll(resp.Body)
-	duration := time.Since(start)
-	if err != nil {
-		c.metrics.RecordRequest(method, url, duration, false)
-		c.metrics.RecordError("response_read_error")
-		c.logger.Error("error while reading response body", "error", err.Error())
-		return nil, fmt.Errorf("failed to read response body: %w", err)
-	}
-	c.logger.Debug("received HTTP response", "method", method, "url", url, "status", resp.Status(), "body", string(resBytes))
-
-	c.httpClient.SetCookies(resp.Cookies())
-
-	// The backend serves HTML error pages (login redirects, maintenance pages)
-	// instead of JSON when the session is invalid or the API has changed; catch
-	// that here once so individual call sites don't have to.
-	if isHTMLResponse(resBytes) {
-		c.metrics.RecordRequest(method, url, duration, false)
-		c.metrics.RecordError("html_response")
-		c.isAlive.Store(false)
-		c.lastValidated.Store(0)
-		c.logger.Error("received HTML error page instead of JSON", "method", method, "url", url, "response_start", getResponsePreview(resBytes, 200))
-		return nil, errHTMLResponse(url)
-	}
-
-	r, ok := c.parseResponse(resBytes)
-	if !ok {
-		c.metrics.RecordRequest(method, url, duration, false)
-		c.metrics.RecordError("parse_error")
-		c.isAlive.Store(false)
-		return nil, errors.New("failed to parse response")
-	}
-
-	if resp.IsStatusSuccess() && r.Success {
-		c.metrics.RecordRequest(method, url, duration, true)
-		c.isAlive.Store(true)
-		// Any successful API response resets the backend's idle-session timer, so
-		// it doubles as proof of session validity (see validateSession).
-		c.lastValidated.Store(time.Now().Unix())
-		return &r, nil
-	}
-
-	c.handleAPIError(&r)
-
-	if resp.IsStatusSuccess() && !r.Success {
-		// handleAPIError (above) already classifies and logs the specific error;
-		// this is redundant diagnostic detail, so keep it at debug. A genuine,
-		// unrecovered failure still surfaces via the retry-exhaustion error path.
-		c.logger.Debug("API returned success=false despite HTTP 200",
-			"method", method, "url", url, "errorCode", r.ErrorCode, "dataName", r.DataName)
-
-		if r.ErrorCode == apiErrors["API_ERROR_VEHICLE_SETUP"] {
-			return c.handleVehicleSetupError(&r, method, url, duration)
-		}
-
-		c.metrics.RecordRequest(method, url, duration, false)
-		c.isAlive.Store(false)
-		if r.ErrorCode != "" {
-			// Map the wire code to a typed error (NegativeAckError, PINLockedError,
-			// retryable APIError, etc.) so callers can use errors.As/Is. The retry
-			// layer keys off APIError.Code/Retryable, both preserved by ParseAPIError.
-			parsedErr := ParseAPIError(r.ErrorCode)
-			if IsSessionError(parsedErr) {
-				// The cached session-validity window no longer holds.
-				c.lastValidated.Store(0)
-			}
-			return nil, parsedErr
-		}
-		return nil, APIError{Code: "API_SUCCESS_FALSE", Message: "API request failed with success=false", Retryable: true}
-	}
-
-	c.metrics.RecordRequest(method, url, duration, false)
-	c.isAlive.Store(false)
-	return nil, fmt.Errorf("request failed with status %s", resp.Status())
-}
-
-// parseResponse parses the JSON response from the MySubaru API into a Response struct.
-func (c *Client) parseResponse(b []byte) (Response, bool) {
-	var r Response
-	err := json.Unmarshal(b, &r)
-	if err != nil {
-		c.logger.Error("error while parsing json", "error", err.Error())
-		return r, false
-	}
-	return r, true
-}
-
-// validateSession checks that the current session is still valid, trusting the
-// recent-activity window first: every successful API response proves the
-// session alive for sessionValidityWindow, so within it no round-trip is made.
-// Past the window it calls validateSession.json, re-selects the current VIN,
-// and falls back to full re-authentication when either step fails.
-func (c *Client) validateSession(ctx context.Context) bool {
-	if c == nil {
-		return false
-	}
-	if last := c.lastValidated.Load(); last > 0 && time.Since(time.Unix(last, 0)) < sessionValidityWindow {
-		return true
-	}
-	reqURL := MOBILE_API_VERSION + apiURLs["API_VALIDATE_SESSION"]
-	resp, err := c.execute(ctx, GET, reqURL, map[string]string{}, false)
-	if err != nil {
-		c.logger.Error("error while executing validateSession request", "request", "validateSession", "error", err.Error())
-		return c.reauthenticateAndSelect(ctx)
-	}
-	if resp == nil {
-		c.logger.Warn("validateSession returned nil response; forcing re-auth")
-		return c.reauthenticateAndSelect(ctx)
-	}
-	c.logger.Debug("http request output", "request", "validateSession", "body", resp)
-
-	if resp.Success {
-		if _, err := c.SelectVehicle(ctx, c.getCurrentVin()); err == nil {
-			return true
-		} else {
-			errMsg := err.Error()
-			c.logger.Warn("select vehicle failed during session validation; attempting re-auth", "request", "validateSession", "error", errMsg)
-			return c.reauthenticateAndSelect(ctx)
-		}
-	}
-
-	return c.reauthenticateAndSelect(ctx)
-}
-
-// reauthenticateAndSelect forces re-authentication and re-selects the current VIN.
-// Returns true on success, false if either step fails.
-func (c *Client) reauthenticateAndSelect(ctx context.Context) bool {
-	if ok, err := c.auth(ctx); !ok || err != nil {
-		if err != nil {
-			c.logger.Error("error while re-authenticating", "request", "validateSession", "error", err.Error())
-		} else {
-			c.logger.Error("reauthentication failed", "request", "validateSession")
-		}
-		return false
-	}
-
-	// Ensure we have a VIN to select. Fall back to the first known VIN after auth.
-	if c.getCurrentVin() == "" {
-		if vins := c.getVins(); len(vins) > 0 {
-			c.setCurrentVin(vins[0])
-		}
-	}
-
-	if _, err := c.SelectVehicle(ctx, c.getCurrentVin()); err != nil {
-		c.logger.Error("error while selecting vehicle", "request", "validateSession", "error", err.Error())
-		return false
-	}
-
-	return true
-}
-
-// Authenticate attempts to authenticate the client. needs2FA reports that the
-// device must complete 2FA/device registration (via RequestAuthCode and
-// SubmitAuthCode) before authentication can succeed; transport/parse errors are
-// NOT treated as 2FA-required — they are genuine failures.
-func (c *Client) Authenticate(ctx context.Context) (ok bool, needs2FA bool, err error) {
-	ok, err = c.auth(ctx)
-
-	if !ok && errors.Is(err, ErrDeviceNotRegistered) {
-		return false, true, err // Device registration required
-	}
-
-	return ok, false, err
-}
-
 // GetAppStatus queries the MySubaru availability/maintenance gate
 // (appStatus.json). The mobile app checks it before login; a success=false
 // reply means the backend is in a maintenance window, which is reported as
@@ -898,10 +423,10 @@ func (c *Client) GetAppStatus(ctx context.Context) (bool, error) {
 	reqURL := MOBILE_API_VERSION + apiURLs["API_APP_STATUS"]
 	// Single attempt: a "down for maintenance" reply must not be ground through
 	// the retry/backoff loop before being reported.
-	resp, err := c.executeWithRetry(ctx, GET, reqURL, map[string]string{"_": timestamp()}, false, 0)
+	resp, err := c.executeOnce(ctx, apiRequest{method: GET, url: reqURL, params: map[string]string{"_": timestamp()}})
 	if err != nil {
 		var apiErr APIError
-		if errors.As(err, &apiErr) && apiErr.Code != ErrNetworkError.Code {
+		if errors.As(err, &apiErr) && apiErr.Code != ErrNetworkError.Code && !strings.HasPrefix(apiErr.Code, "HTTP_") {
 			// The backend answered with success=false: unavailable, not broken.
 			c.logger.Warn("MySubaru API reports unavailable", "request", "GetAppStatus", "code", apiErr.Code)
 			return false, nil
@@ -920,16 +445,187 @@ func (c *Client) Logout(ctx context.Context) error {
 	reqURL := MOBILE_API_VERSION + apiURLs["API_INVALIDATE_SESSION"]
 	// Single attempt: retrying (or re-authenticating) while tearing the session
 	// down would defeat the purpose.
-	_, err := c.executeWithRetry(ctx, GET, reqURL, map[string]string{"_": timestamp()}, false, 0)
+	_, err := c.executeOnce(ctx, apiRequest{method: GET, url: reqURL, params: map[string]string{"_": timestamp()}})
 
 	c.isAuthenticated.Store(false)
-	c.isAlive.Store(false)
-	c.lastValidated.Store(0)
+	c.invalidateSession()
 
 	if err != nil && !IsSessionError(err) {
 		c.logger.Warn("error while invalidating session", "request", "Logout", "error", err.Error())
 		return fmt.Errorf("Logout request failed: %w", err)
 	}
 	c.logger.Debug("session invalidated", "request", "Logout")
+	return nil
+}
+
+// Authenticate attempts to authenticate the client. needs2FA reports that the
+// device must complete 2FA/device registration (via RequestAuthCode and
+// SubmitAuthCode) before authentication can succeed; transport/parse errors are
+// NOT treated as 2FA-required — they are genuine failures.
+func (c *Client) Authenticate(ctx context.Context) (ok bool, needs2FA bool, err error) {
+	err = c.withRetry(ctx, apiURLs["API_LOGIN"], false, maxRequestRetries, func() error {
+		c.sessMu.Lock()
+		defer c.sessMu.Unlock()
+		return c.login(ctx)
+	})
+	return err == nil, errors.Is(err, ErrDeviceNotRegistered), err
+}
+
+// auth sends one login request. Callers must hold sessMu.
+func (c *Client) auth(ctx context.Context) error {
+	resp, err := c.executeOnce(ctx, apiRequest{
+		method: POST,
+		url:    MOBILE_API_VERSION + apiURLs["API_LOGIN"],
+		params: map[string]string{
+			"env":           "cloudprod",
+			"deviceType":    "android",
+			"loginUsername": c.credentials.Username,
+			"password":      c.credentials.Password,
+			"deviceId":      c.credentials.DeviceID,
+			"passwordToken": "",
+			"selectedVin":   "",
+			"pushToken":     "",
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("error while executing auth request: %w", err)
+	}
+
+	var sd SessionData
+	if err := json.Unmarshal(resp.Data, &sd); err != nil {
+		return fmt.Errorf("failed to parse auth response: %w", err)
+	}
+
+	if !sd.DeviceRegistered {
+		if err := c.getContactMethods(ctx); err != nil {
+			return fmt.Errorf("error while getting contact methods: %w", err)
+		}
+		c.logger.Error("device is not registered", "request", "auth", "deviceId", c.credentials.DeviceID)
+		return fmt.Errorf("%w: %s", ErrDeviceNotRegistered, c.credentials.DeviceID)
+	}
+	c.updateRegistration(&sd)
+
+	if len(sd.Vehicles) == 0 {
+		return ErrNoVehicles
+	}
+	c.setVins(sessionVins(&sd)) // replaces (not appends) so re-auth doesn't duplicate VINs
+
+	// The new session has no vehicle selected yet.
+	c.setSelectedVin("")
+	c.loginAt.Store(time.Now().Unix())
+	c.needsLogin.Store(false)
+	c.logger.Debug("MySubaru API client authenticated")
+	return nil
+}
+
+func (c *Client) updateRegistration(sd *SessionData) {
+	if sd.DeviceRegistered && sd.RegisteredDevicePermanent {
+		c.isAuthenticated.Store(true)
+		c.isRegistered.Store(true)
+		c.isAlive.Store(true)
+	}
+}
+
+func sessionVins(sd *SessionData) []string {
+	vins := make([]string, 0, len(sd.Vehicles))
+	for i := range sd.Vehicles {
+		vins = append(vins, sd.Vehicles[i].Vin)
+	}
+	return vins
+}
+
+// validateSession reports whether a live session exists, logging in again when
+// needed.
+func (c *Client) validateSession(ctx context.Context) bool {
+	c.sessMu.Lock()
+	defer c.sessMu.Unlock()
+	return c.ensureSession(ctx, "") == nil
+}
+
+// SelectVehicle selects a vehicle by its VIN. If no VIN is provided, it uses the current VIN.
+func (c *Client) SelectVehicle(ctx context.Context, vin string) (*VehicleData, error) {
+	if vin == "" {
+		vin = c.getCurrentVin()
+	}
+	if err := ValidateVIN(vin); err != nil {
+		return nil, err
+	}
+	return c.fetchVehicleData(ctx, vin)
+}
+
+// fetchVehicleData selects a vehicle and returns its details.
+func (c *Client) fetchVehicleData(ctx context.Context, vin string) (*VehicleData, error) {
+	var vd *VehicleData
+	err := c.withRetry(ctx, apiURLs["API_SELECT_VEHICLE"], false, maxRequestRetries, func() error {
+		c.sessMu.Lock()
+		defer c.sessMu.Unlock()
+		if err := c.ensureSession(ctx, ""); err != nil {
+			return err
+		}
+		var err error
+		vd, err = c.selectVehicle(ctx, vin)
+		return err
+	})
+	return vd, err
+}
+
+// GetVehicles retrieves a list of vehicles associated with the client's account.
+func (c *Client) GetVehicles(ctx context.Context) ([]*Vehicle, error) {
+	var vehicles []*Vehicle
+	for _, vin := range c.getVins() {
+		vehicle, err := c.GetVehicleByVin(ctx, vin)
+		if err != nil {
+			return nil, fmt.Errorf("cannot get vehicle data: %w", err)
+		}
+		vehicles = append(vehicles, vehicle)
+	}
+	return vehicles, nil
+}
+
+// RefreshVehicles reloads the list of vehicles on the account.
+func (c *Client) RefreshVehicles(ctx context.Context) error {
+	resp, err := c.do(ctx, apiRequest{
+		method:  GET,
+		url:     MOBILE_API_VERSION + apiURLs["API_REFRESH_VEHICLES"],
+		session: true,
+		retries: maxRequestRetries,
+	})
+	if err != nil {
+		return fmt.Errorf("RefreshVehicles request failed: %w", err)
+	}
+	var sd SessionData
+	if err := json.Unmarshal(resp.Data, &sd); err != nil {
+		return fmt.Errorf("failed to parse RefreshVehicles response: %w", err)
+	}
+
+	c.updateRegistration(&sd)
+	vins := sessionVins(&sd)
+	c.setVins(vins)
+	c.setSelectedVin("") // refreshing may change the backend's selection
+	c.logger.Info("vehicles refreshed successfully", "count", len(vins))
+	return nil
+}
+
+// RemoteUnlock unlocks the vehicle remotely and waits for the vehicle to
+// confirm it.
+func (c *Client) RemoteUnlock(ctx context.Context, vin string) error {
+	if !c.hasVin(vin) {
+		return errors.New("VIN not in list")
+	}
+	vd, err := c.fetchVehicleData(ctx, vin)
+	if err != nil {
+		return fmt.Errorf("failed to select vehicle: %w", err)
+	}
+	v := &Vehicle{Vin: vin, Features: vd.Features, SubscriptionFeatures: vd.SubscriptionFeatures, client: c}
+	ch, err := v.Unlock(ctx)
+	if err != nil {
+		return err
+	}
+	for range ch { //nolint:revive // drain until the command has ended
+	}
+	if err := v.LastCommandError(); err != nil {
+		return fmt.Errorf("RemoteUnlock failed: %w", err)
+	}
+	c.logger.Info("Vehicle unlocked successfully", "vin", vin)
 	return nil
 }
