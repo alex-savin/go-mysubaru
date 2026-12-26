@@ -965,7 +965,7 @@ func isValidLocation(lat, lon float64) bool {
 // function reports whether a field carried a usable value.
 func unmarshalSensors(data json.RawMessage, out any) (has func(string) bool, err error) {
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
+	if err = json.Unmarshal(data, &fields); err != nil {
 		return nil, err
 	}
 	for name, raw := range fields {
@@ -977,7 +977,7 @@ func unmarshalSensors(data json.RawMessage, out any) (has func(string) bool, err
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(clean, out); err != nil {
+	if err = json.Unmarshal(clean, out); err != nil {
 		return nil, err
 	}
 	return func(name string) bool {
@@ -1291,7 +1291,7 @@ func (v *Vehicle) runCommand(ctx context.Context, params map[string]string, reqU
 
 		state := strings.ToLower(sr.RemoteServiceState)
 		if state == "finished" || state == "failed" {
-			if err := serviceRequestError(&sr, resp.Data); err != nil {
+			if err = serviceRequestError(&sr, resp.Data); err != nil {
 				return v.commandError(err)
 			}
 			if isLocateURL(reqUrl) {
@@ -1313,7 +1313,7 @@ func (v *Vehicle) runCommand(ctx context.Context, params map[string]string, reqU
 			polls++
 		}
 		v.client.logger.Debug("remote command is in progress", "state", state, "id", requestID)
-		if err := sleepCtx(ctx, wait); err != nil {
+		if err = sleepCtx(ctx, wait); err != nil {
 			return err
 		}
 		resp, err = v.request(ctx, apiRequest{method: GET, url: pollingUrl, params: map[string]string{"serviceRequestId": requestID}})
