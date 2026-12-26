@@ -4,9 +4,25 @@
 [![Go Report Card](https://goreportcard.com/badge/github.com/alex-savin/go-mysubaru)](https://goreportcard.com/report/github.com/alex-savin/go-mysubaru)
 [![Go Reference](https://pkg.go.dev/badge/github.com/alex-savin/go-mysubaru/v2.svg)](https://pkg.go.dev/github.com/alex-savin/go-mysubaru/v2)
 
-A Go client library for interacting with the MySubaru API. Supports authentication, vehicle status, remote commands, and more.
+A Go client library for the MySubaru API: authentication, vehicle status, remote commands, climate presets, alerts, trips and more.
+
+It is an unofficial library, not affiliated with Subaru. Release notes are in [CHANGELOG.md](CHANGELOG.md), and a runnable program is in [example/](example/).
+
+## Features
+
+- **Authentication**: login, two-factor verification, automatic session renewal
+- **Vehicle status**: odometer, fuel level, tire pressure, doors, windows and locks, and when the vehicle reported them
+- **Remote commands**: lock/unlock, remote start/stop, horn and lights, sent once and confirmed by the vehicle
+- **Climate presets**: use Subaru's presets, and manage your own
+- **Alerts and valet mode**: geofence, speed fence, curfew
+- **EV support**: battery status, charging, charge schedules
+- **Health**: trouble codes, warning lights, recalls
+
+It supports the G1 to G4 telematics generations and the servers for the USA and Canada. G4 has not been tested with a real vehicle.
 
 ## Installation
+
+Requires Go 1.26 or newer.
 
 ```bash
 go get github.com/alex-savin/go-mysubaru/v2
@@ -51,7 +67,7 @@ func main() {
     // Authenticate
     ok, needs2FA, authErr := client.Authenticate(ctx)
     if needs2FA {
-        log.Fatal("Device not registered; 2FA verification required")
+        log.Fatal("Device not registered; see Two-Factor Authentication below")
     }
     if !ok || authErr != nil {
         log.Fatal("Authentication failed:", authErr)
@@ -74,9 +90,15 @@ func main() {
 ### From File (YAML or JSON)
 
 ```go
-data, _ := os.ReadFile("config.yaml")
-cfg, _ := config.FromBytes(data)
-client, _ := mysubaru.New(cfg)
+data, err := os.ReadFile("config.yaml")
+if err != nil {
+    log.Fatal(err)
+}
+cfg, err := config.FromBytes(data)
+if err != nil {
+    log.Fatal(err)
+}
+client, err := mysubaru.New(cfg)
 ```
 
 ### Example config.yaml
@@ -95,6 +117,28 @@ mysubaru:
 logging:
   level: info
   output: TEXT  # or JSON
+```
+
+Keep the same `deviceid` between runs: MySubaru asks for a verification code for every device that it doesn't know.
+
+## Two-Factor Authentication
+
+If `Authenticate` returns `needs2FA`, register the device once:
+
+```go
+// The email address must be one of the account's contact methods.
+if err := client.RequestAuthCode(ctx, "your-email@example.com"); err != nil {
+    log.Fatal(err)
+}
+
+var code string
+fmt.Print("Verification code: ")
+fmt.Scanln(&code)
+
+// true remembers the device; false registers it for this session only.
+if err := client.SubmitAuthCode(ctx, code, true); err != nil {
+    log.Fatal(err)
+}
 ```
 
 ## Metrics
@@ -187,14 +231,14 @@ func (p *PrometheusMetrics) RecordRetry(endpoint string, attempt int) {
 ```go
 cfg := &config.Config{
     MySubaru: config.MySubaru{
-        Credentials: config.Credentials{...},
+        Credentials: credentials,
         Region:      "USA",
     },
     Logger:  slog.Default(),
     Metrics: NewPrometheusMetrics(),
 }
 
-client, _ := mysubaru.New(cfg)
+client, err := mysubaru.New(cfg)
 ```
 
 If no `Metrics` is provided, a no-op recorder is used.
@@ -212,6 +256,9 @@ If no `Metrics` is provided, a no-op recorder is used.
 | `SubmitAuthCode(ctx, code string, permanent bool) error` | Submits the 2FA verification code |
 | `GetAppStatus(ctx) (bool, error)` | Checks the API availability / maintenance gate (no auth required) |
 | `Logout(ctx) error` | Invalidates the session on the backend and clears local auth state |
+| `UpdatePIN(pin string) error` | Replaces the PIN and allows commands again after a rejected PIN |
+
+A login that MySubaru rejects is not sent again for an hour, so that the account doesn't get locked. Expired sessions are renewed automatically.
 
 #### Vehicle Management
 
@@ -220,17 +267,18 @@ If no `Metrics` is provided, a no-op recorder is used.
 | `GetVehicles(ctx) ([]*Vehicle, error)` | Returns all vehicles associated with the account |
 | `GetVehicleByVin(ctx, vin string) (*Vehicle, error)` | Returns a specific vehicle by VIN |
 | `SelectVehicle(ctx, vin string) (*VehicleData, error)` | Selects a vehicle for subsequent operations |
-| `RefreshVehicles(ctx) error` | Refreshes vehicle data from the API |
+| `RefreshVehicles(ctx) error` | Refreshes the account's list of vehicles from the API |
 
-All `Client` and `Vehicle` API methods take a `context.Context` as their first
-argument, which bounds the request (including retries and command polling) and
-allows cancellation.
+All methods that call the API take a `context.Context` as their first argument,
+which bounds the request (including retries and command polling) and allows
+cancellation. The methods are safe for concurrent use. The fields of a `Vehicle`
+are not: don't read them while another goroutine refreshes the same vehicle.
 
 ### Vehicle Methods
 
 #### Remote Commands
 
-All remote commands return `(chan string, error)`. The channel receives status updates as the command progresses. The last one is always `finished` (the vehicle confirmed the command) or `error`; then the channel is closed. After `error`, `vehicle.LastCommandError()` tells why, for example `mysubaru.ErrDoorNotClosed`.
+All remote commands return `(chan string, error)`. The channel receives states such as `started` or `scheduled` as the command progresses. The last one is always `finished` (the vehicle confirmed the command) or `error`; then the channel is closed. After `error`, `vehicle.LastCommandError()` tells why, for example `mysubaru.ErrDoorNotClosed`.
 
 A command is sent only once: after a network error the vehicle may still have received it, so check its state before sending it again. After a rejected PIN, further commands are refused until `client.UpdatePIN(pin)` is called, because repeated attempts lock the PIN.
 
@@ -250,9 +298,18 @@ vehicle.HornStop(ctx)
 vehicle.LightsStart(ctx)
 vehicle.LightsStop(ctx)
 
-// EV Charging (PHEV/BEV only)
+// EV Charging (plug-in hybrids only)
 vehicle.ChargeOn(ctx)
+
+// Cancel a pending command
+vehicle.LockCancel(ctx)
+vehicle.UnlockCancel(ctx)
+vehicle.EngineStartCancel(ctx)
+vehicle.LightsCancel(ctx)
+vehicle.HornLightsCancel(ctx)
 ```
+
+`runMinutes` must be 0, 1, 5 or 10, and `delayMinutes` 0 to 60. `profileName` is a key of `vehicle.ClimateProfiles`, such as `"subaru_preset_full_heat"`. The defaults are used if there is no such profile.
 
 #### Vehicle Information
 
@@ -265,7 +322,7 @@ vehicle.ModelYear        // "2020"
 vehicle.ModelName        // "Outback"
 
 // Status
-vehicle.EngineState      // "IGNITION_OFF", "RUNNING", etc.
+vehicle.EngineState      // "IGNITION_OFF", "IGNITION_ON", etc.
 vehicle.Odometer.Miles   // 24999
 vehicle.DistanceToEmpty.Miles      // 149
 vehicle.DistanceToEmpty.Percentage // 66
@@ -275,17 +332,17 @@ vehicle.FuelConsumptionAvg.MPG     // 18.5
 vehicle.FuelConsumptionAvg.LP100Km // 12.7
 
 // Component states
-vehicle.Doors["FrontLeft"].Status   // "CLOSED"
-vehicle.Doors["FrontLeft"].Locked   // true
-vehicle.Windows["FrontLeft"].Status // "CLOSED"
-vehicle.Tires["FrontLeft"].PressurePsi // 32.5
+vehicle.Doors["door_front_left"].Status       // "CLOSED" or "OPEN"
+vehicle.Doors["door_front_left"].Lock         // "LOCKED" or "UNLOCKED"; empty if not reported
+vehicle.Windows["window_front_left"].Status   // "CLOSE", "VENTED" or "OPEN"
+vehicle.Tires["tire_front_left"].PressurePsi  // 32
 
 // Location
 vehicle.GeoLocation.Latitude  // 40.7128
 vehicle.GeoLocation.Longitude // -74.0060
 vehicle.GeoLocation.Heading   // 180
 
-// EV Status (for PHEV/BEV)
+// EV Status (plug-in hybrids)
 vehicle.IsEV()                           // true/false
 vehicle.EVStatus.StateOfChargePercent    // 80
 vehicle.EVStatus.DistanceToEmptyMiles    // 25
@@ -293,17 +350,28 @@ vehicle.EVStatus.IsPluggedIn             // true
 vehicle.EVStatus.ChargerStateType        // "CHARGING"
 
 // Trouble codes
-vehicle.Troubles["P0301"]  // Trouble{Code: "P0301", Description: "Cylinder 1 Misfire"}
+for code, trouble := range vehicle.Troubles {
+    fmt.Printf("%s: %s\n", code, trouble.Description)
+}
 ```
+
+`GetVehicles` loads all of this. To load it again, use `GetVehicleStatus(ctx)` (locks, fuel, odometer, tires, position), `GetVehicleCondition(ctx)` (doors, windows, EV battery) and `GetVehicleHealth(ctx)` (trouble codes).
+
+`vehicle.LockState()` returns whether all doors are locked, and whether that is known at all, because not every vehicle reports it.
+
+#### How Current Is the Data?
+
+MySubaru only stores what the vehicle last sent. The vehicle sends its state on some events, such as the end of a trip, but not every time it is locked or unlocked. `vehicle.ReportedAt()` is when the vehicle sent its readings; `vehicle.Updated` is only when they were fetched.
+
+`vehicle.GetLocation(ctx, true)` makes the vehicle send its position and current state. It wakes up the vehicle and uses its battery, so don't call it often. Call `GetVehicleStatus` afterwards to load the new readings.
 
 #### Climate Profiles
 
 ```go
-// Get available climate presets (Subaru defaults + user presets)
-vehicle.GetClimatePresets(ctx)
-
-// Get user-defined presets only
-vehicle.GetClimateUserPresets(ctx)
+// GetVehicles loads all presets. To load them again:
+vehicle.GetClimatePresets(ctx)      // Subaru's own presets
+vehicle.GetClimateUserPresets(ctx)  // user-defined presets
+vehicle.GetClimateQuickPresets(ctx) // the preset of the app's quick start button
 
 // Access presets
 for name, profile := range vehicle.ClimateProfiles {
@@ -328,43 +396,45 @@ presets := []mysubaru.ClimateProfile{
         AirConditionOn:            "false",
     },
 }
-err := vehicle.SaveClimateUserPresets(ctx, presets)
+err = vehicle.SaveClimateUserPresets(ctx, presets)
 ```
+
+The keys of `ClimateProfiles` are made of the type and the name of a preset, for example `subaru_preset_full_cool` or `user_preset_morning_commute`.
+
+#### Alerts, Trips and Other Services
+
+| Area | Methods |
+|------|---------|
+| Valet mode | `ValetModeStart`, `ValetModeStop`, `GetValetModeStatus`, `GetValetModeSettings`, `SaveValetModeSettings` |
+| Geofence | `SetGeoFence`, `UpdateGeoFence`, `DeleteGeoFence`, `ActivateGeoFence`, `DeactivateGeoFence`, `GetGeoFenceSettings`, `SaveGeoFenceSettings` |
+| Speed fence | `SetSpeedFence`, `ActivateSpeedFence`, `DeactivateSpeedFence`, `GetSpeedFenceSettings`, `SaveSpeedFenceSettings` |
+| Curfew | `SetCurfew`, `ActivateCurfew`, `DeactivateCurfew`, `GetCurfewSettings`, `SaveCurfewSettings` |
+| Trips | `TripLogStart`, `TripLogStop`, `GetTrips`, `DeleteTrip` |
+| Destinations | `SendPOI`, `GetFavoritePOIs`, `SaveFavoritePOI` |
+| EV charging | `ChargeOn`, `FetchEVChargeSettings`, `SaveEVChargeSettings`, `DeleteEVChargeSchedule` |
+| Information | `GetRecalls`, `GetWarningLights`, `GetModelInfo`, `GetRoadsideAssistance`, `RequestRoadsideAssistance` |
+
+What works depends on the vehicle and on its subscription. The full reference is on [pkg.go.dev](https://pkg.go.dev/github.com/alex-savin/go-mysubaru/v2).
 
 ### Example: Remote Start with Status Tracking
 
 ```go
-package main
+// Start the engine for 10 minutes with one of Subaru's climate presets
+statusChan, err := vehicle.EngineStartWithProfile(ctx, 10, 0, false, "subaru_preset_full_heat")
+if err != nil {
+    log.Fatal(err)
+}
 
-import (
-    "context"
-    "fmt"
-    "log"
-
-    "github.com/alex-savin/go-mysubaru/v2"
-    "github.com/alex-savin/go-mysubaru/v2/config"
-)
-
-func main() {
-    // Setup client...
-    ctx := context.Background()
-    cfg := &config.Config{...}
-    client, _ := mysubaru.New(cfg)
-    client.Authenticate(ctx)
-
-    vehicles, _ := client.GetVehicles(ctx)
-    vehicle := vehicles[0]
-
-    // Start engine with climate profile
-    statusChan, err := vehicle.EngineStartWithProfile(ctx, 10, 0, false, "Winter")
-    if err != nil {
-        log.Fatal(err)
-    }
-
-    // Track command progress
-    for status := range statusChan {
-        fmt.Printf("Status: %s\n", status)
-        // Outputs: "started", "pending", "success" or "failed"
+// Track the command; "finished" or "error" comes last
+var status string
+for status = range statusChan {
+    fmt.Println("Status:", status)
+}
+if status == "error" {
+    if err := vehicle.LastCommandError(); errors.Is(err, mysubaru.ErrDoorNotClosed) {
+        log.Println("Close the doors first")
+    } else {
+        log.Println("Remote start failed:", err)
     }
 }
 ```
@@ -372,7 +442,7 @@ func main() {
 ### Example: Monitor Vehicle Location
 
 ```go
-// Get current location (cached)
+// The last known location
 fmt.Printf("Location: %f, %f\n", vehicle.GeoLocation.Latitude, vehicle.GeoLocation.Longitude)
 
 // Force refresh from vehicle
@@ -386,8 +456,8 @@ for status := range statusChan {
 }
 
 // Now access updated location
-fmt.Printf("Updated: %f, %f (heading %d°)\n", 
-    vehicle.GeoLocation.Latitude, 
+fmt.Printf("Updated: %f, %f (heading %d°)\n",
+    vehicle.GeoLocation.Latitude,
     vehicle.GeoLocation.Longitude,
     vehicle.GeoLocation.Heading)
 ```
@@ -395,20 +465,13 @@ fmt.Printf("Updated: %f, %f (heading %d°)\n",
 ### Example: Check Door and Window States
 
 ```go
-vehicles, _ := client.GetVehicles(ctx)
-vehicle := vehicles[0]
-
 // Check all doors
 for name, door := range vehicle.Doors {
     status := "closed"
     if door.Status != "CLOSED" {
         status = "OPEN"
     }
-    lockStatus := "unlocked"
-    if door.Locked {
-        lockStatus = "locked"
-    }
-    fmt.Printf("%s: %s, %s\n", name, status, lockStatus)
+    fmt.Printf("%s: %s, %s\n", name, status, door.Lock)
 }
 
 // Check all windows
@@ -418,24 +481,19 @@ for name, window := range vehicle.Windows {
 
 // Check tire pressures
 for name, tire := range vehicle.Tires {
-    fmt.Printf("%s: %.1f PSI\n", name, tire.PressurePsi)
+    fmt.Printf("%s: %d PSI\n", name, tire.PressurePsi)
 }
 ```
 
 ### Example: Manage Climate Presets
 
 ```go
-vehicles, _ := client.GetVehicles(ctx)
-vehicle := vehicles[0]
-
-// Fetch all climate presets (Subaru defaults + user-defined)
-vehicle.GetClimatePresets(ctx)
-
 // List available presets
 fmt.Println("Available climate presets:")
-for name, profile := range vehicle.ClimateProfiles {
-    fmt.Printf("  %s: %d°F, Fan: %s, Mode: %s\n", 
+for key, profile := range vehicle.ClimateProfiles {
+    fmt.Printf("  %s (%s): %d°F, Fan: %s, Mode: %s\n",
         profile.Name,
+        key,
         profile.ClimateZoneFrontTemp,
         profile.ClimateZoneFrontAirVolume,
         profile.ClimateZoneFrontAirMode)
@@ -456,7 +514,9 @@ newPreset := mysubaru.ClimateProfile{
 }
 
 // Get existing user presets and add the new one
-vehicle.GetClimateUserPresets(ctx)
+if err := vehicle.GetClimateUserPresets(ctx); err != nil {
+    log.Fatal(err)
+}
 var userPresets []mysubaru.ClimateProfile
 for _, p := range vehicle.ClimateProfiles {
     if p.PresetType == "userPreset" {
@@ -481,8 +541,6 @@ if err := vehicle.DeleteClimateUserPreset(ctx, "My Morning Commute"); err != nil
 The library provides typed errors for common API failures:
 
 ```go
-import "errors"
-
 _, _, err := client.Authenticate(ctx)
 if err != nil {
     var apiErr mysubaru.APIError
@@ -498,6 +556,16 @@ if err != nil {
     }
 }
 
+// Check if the username or password was rejected
+if mysubaru.IsCredentialsError(err) {
+    // Don't try again with the same ones: that can lock the account.
+}
+
+// Check if the vehicle refused a command, for example ErrDoorNotClosed or ErrIgnitionOn
+if mysubaru.IsNegativeAckError(vehicle.LastCommandError()) {
+    // Trying again doesn't help until the reason is gone.
+}
+
 // Check if error is retryable
 if mysubaru.IsRetryableError(err) {
     // The failure may be temporary. Don't repeat remote commands blindly, though:
@@ -505,13 +573,9 @@ if mysubaru.IsRetryableError(err) {
 }
 ```
 
-## Features
+## Related Projects
 
-- **Authentication**: Login, 2FA verification, session management
-- **Vehicle Status**: Odometer, fuel level, tire pressure, door/window states
-- **Remote Commands**: Lock/unlock, remote start/stop, horn/lights
-- **EV Support**: Battery status, charging control
-- **Health Reports**: Trouble codes, maintenance alerts
+- [hassio-integration-mysubaru](https://github.com/alex-savin/hassio-integration-mysubaru): a Home Assistant integration that uses this library through the [MySubaru Websocket app](https://github.com/alex-savin/hassio-apps/tree/main/mysubaru-ws)
 
 ## Contributing
 
@@ -525,4 +589,4 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 
 ## License
 
-MIT
+[MIT](LICENSE)
