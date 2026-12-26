@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Vehicle.LastCommandError()`: why the last remote command failed (for example
   `ErrDoorNotClosed`), available once its channel has delivered `error`.
+- `Vehicle.ReportedAt()`, also in the JSON of a vehicle: when the vehicle sent its
+  readings. `Updated` is when they were fetched, which can be much later.
 - `Vehicle.FetchEVChargeSettings()`: returns the EV charging settings, which
   `GetEVChargeSettings` only checked.
 - `Client.UpdatePIN()`: replaces the PIN and allows commands again after a

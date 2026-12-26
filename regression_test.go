@@ -585,6 +585,47 @@ func TestMissingReadingsKeepLastValue(t *testing.T) {
 	check("nulls", 0)
 }
 
+func TestReportedAt(t *testing.T) {
+	f, _, vs := newFakeVehicles(t, 1)
+	v := vs[0]
+	data := map[string]any{"odometerValue": 5000}
+	f.setOverride(func(w http.ResponseWriter, _ *http.Request, path string) bool {
+		if path != apiURLs["API_VEHICLE_STATUS"] {
+			return false
+		}
+		writeData(w, "vehicleStatus", data)
+		return true
+	})
+	check := func(when string, eventDate any, want time.Time) {
+		t.Helper()
+		f.mu.Lock()
+		data["eventDate"] = eventDate
+		f.mu.Unlock()
+		if err := v.GetVehicleStatus(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := v.ReportedAt(); !got.Equal(want) {
+			t.Errorf("%s: ReportedAt() = %v, want %v", when, got, want)
+		}
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out struct{ ReportedAt *time.Time }
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatal(err)
+		}
+		if want.IsZero() != (out.ReportedAt == nil) || out.ReportedAt != nil && !out.ReportedAt.Equal(want) {
+			t.Errorf("%s: ReportedAt in JSON = %v, want %v", when, out.ReportedAt, want)
+		}
+	}
+	reported := time.UnixMilli(1700000000000)
+	v.reportedAt = time.Time{}
+	check("unknown", nil, time.Time{})
+	check("known", 1700000000000, reported)
+	check("missing keeps the last one", nil, reported)
+}
+
 func TestLocateUpdatesPosition(t *testing.T) {
 	f, _, vs := newFakeVehicles(t, 1)
 	v := vs[0]

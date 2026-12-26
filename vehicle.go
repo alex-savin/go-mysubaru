@@ -89,9 +89,11 @@ type Vehicle struct {
 	client  *Client
 
 	// lastCommandErr is the outcome of the last completed remote command;
-	// locatedAt is when the position of the last locate result was taken.
+	// locatedAt is when the position of the last locate result was taken;
+	// reportedAt is when the vehicle sent the readings of the last status.
 	lastCommandErr error
 	locatedAt      time.Time
+	reportedAt     time.Time
 
 	// mu guards concurrent access to this vehicle's mutable state (the maps,
 	// GeoLocation, EVStatus, Updated, etc.). Polling, location updates, and
@@ -104,7 +106,8 @@ type Vehicle struct {
 
 // MarshalJSON provides custom JSON serialization for Vehicle.
 // It includes a computed "EV" field for backwards compatibility with clients
-// that check this field to determine if the vehicle is electric.
+// that check this field to determine if the vehicle is electric, and the time of
+// ReportedAt, if it is known.
 func (v *Vehicle) MarshalJSON() ([]byte, error) {
 	type VehicleAlias Vehicle // Alias to avoid infinite recursion
 
@@ -115,11 +118,26 @@ func (v *Vehicle) MarshalJSON() ([]byte, error) {
 	defer v.mu.RUnlock()
 	return json.Marshal(&struct {
 		*VehicleAlias
-		EV bool `json:"EV"` // Computed field for backwards compatibility
+		EV         bool      `json:"EV"` // Computed field for backwards compatibility
+		ReportedAt time.Time `json:"ReportedAt,omitzero"`
 	}{
 		VehicleAlias: (*VehicleAlias)(v),
 		EV:           slices.Contains(v.Features, FEATURE_PHEV),
+		ReportedAt:   v.reportedAt,
 	})
+}
+
+// ReportedAt returns when the vehicle sent the readings that GetVehicleStatus
+// returned last (doors, locks, fuel, odometer). It is zero if that is not known.
+//
+// MySubaru only stores what the vehicle sent. A vehicle reports on some events,
+// such as the end of a trip, and when it is asked to with GetLocation(ctx, true),
+// but not every time it is locked or unlocked. Updated, in contrast, is when the
+// readings were fetched, so it is recent even if they are old.
+func (v *Vehicle) ReportedAt() time.Time {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.reportedAt
 }
 
 // Door represents a door of a Subaru vehicle with its position, sub-position, status, and lock state.
@@ -899,6 +917,7 @@ func (v *Vehicle) DeleteClimateUserPreset(ctx context.Context, presetName string
 // has reports whether a (JSON) field carried a usable value; the last known
 // value is kept for the others.
 func (v *Vehicle) updateVehicleFromStatus(vs *VehicleStatus, has func(string) bool) {
+	setIf(vs.EventDate.Unix() > 0, &v.reportedAt, vs.EventDate.UTC())
 	if has("vehicleStateType") {
 		v.EngineState = normalizeEngineState(vs.VehicleStateType)
 	}
