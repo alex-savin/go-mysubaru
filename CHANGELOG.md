@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-26
+
 ### Added
 
 - `Vehicle.LastCommandError()`: why the last remote command failed (for example
@@ -262,7 +264,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Session token management with automatic renewal
 - PIN verification for sensitive operations
 
-[Unreleased]: https://github.com/alex-savin/go-mysubaru/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/alex-savin/go-mysubaru/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/alex-savin/go-mysubaru/compare/v2.0.1...v2.1.0
+[2.0.1]: https://github.com/alex-savin/go-mysubaru/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/alex-savin/go-mysubaru/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/alex-savin/go-mysubaru/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/alex-savin/go-mysubaru/releases/tag/v1.0.0
