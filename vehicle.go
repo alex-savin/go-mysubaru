@@ -1508,7 +1508,9 @@ func (v *Vehicle) applyDoorValue(d *Door, fieldType string, value any) {
 	}
 }
 
-// SetDoorLocks optimistically sets the lock state of all known doors. It is
+// SetDoorLocks optimistically sets the lock state of the doors that report one,
+// or of all doors but the hood if none does. Other parts are left alone, because
+// no later report would correct them. It is
 // used to reflect a confirmed remote lock/unlock command immediately, before
 // the next status poll. Subaru only reports door lock status for some vehicles;
 // for those, a later status poll overwrites this with the authoritative value,
@@ -1522,11 +1524,27 @@ func (v *Vehicle) SetDoorLocks(locked bool) {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	reported := false
+	for _, d := range v.Doors {
+		reported = reported || hasLockState(d)
+	}
 	for name, d := range v.Doors {
+		if name == "door_enginehood" || (reported && !hasLockState(d)) {
+			continue
+		}
 		d.Lock = lockState
 		d.Updated = time.Now()
 		v.Doors[name] = d
 	}
+}
+
+// hasLockState reports whether a usable lock value is known for a door.
+func hasLockState(d Door) bool {
+	switch strings.ToUpper(strings.TrimSpace(d.Lock)) {
+	case "", "UNKNOWN", "NOT_EQUIPPED":
+		return false
+	}
+	return true
 }
 
 // DoorLocks returns a snapshot copy of each door's reported lock state
@@ -1552,12 +1570,11 @@ func (v *Vehicle) LockState() (locked bool, known bool) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	for _, d := range v.Doors {
-		val := strings.ToUpper(strings.TrimSpace(d.Lock))
-		if val == "" || val == "UNKNOWN" || val == "NOT_EQUIPPED" {
+		if !hasLockState(d) {
 			continue
 		}
 		known = true
-		if val != "LOCKED" {
+		if !strings.EqualFold(strings.TrimSpace(d.Lock), "LOCKED") {
 			return false, true
 		}
 	}
