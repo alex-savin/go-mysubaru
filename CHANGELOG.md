@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-26
+
+### Fixed
+
+- `Vehicle.SetDoorLocks()` no longer gives the hood (or any other part that
+  reports no lock) a lock state. After a remote unlock, a vehicle locked with the
+  key stayed unlocked, because no later report corrected that part.
+
 ## [2.2.0] - 2026-12-26
 
 ### Added

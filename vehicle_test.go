@@ -35,6 +35,42 @@ func TestVehicleConcurrentAccess(t *testing.T) {
 	wg.Wait()
 }
 
+// TestSetDoorLocks_OnlyReportedLocks: no report would ever correct the lock of
+// a part that has none, like the hood.
+func TestSetDoorLocks_OnlyReportedLocks(t *testing.T) {
+	v := &Vehicle{Doors: map[string]Door{
+		"door_front_left": {Lock: "LOCKED"},
+		"door_boot":       {Lock: "LOCKED"},
+		"door_enginehood": {Status: "CLOSED"},
+	}}
+	v.SetDoorLocks(false)
+	if locked, known := v.LockState(); locked || !known {
+		t.Fatalf("after unlocking: locked=%v known=%v", locked, known)
+	}
+	if lock := v.Doors["door_enginehood"].Lock; lock != "" {
+		t.Errorf("the hood got a lock state: %q", lock)
+	}
+	// Locked with the key: the next report covers only the parts with a lock.
+	v.parseParts("doorFrontLeftLockStatus", "LOCKED")
+	v.parseParts("doorBootLockStatus", "LOCKED")
+	if locked, _ := v.LockState(); !locked {
+		t.Error("still unlocked after the car reported LOCKED")
+	}
+}
+
+// TestSetDoorLocks_NothingReported: vehicles without lock status still show the
+// result of a remote command.
+func TestSetDoorLocks_NothingReported(t *testing.T) {
+	v := &Vehicle{Doors: map[string]Door{"door_front_left": {Lock: "UNKNOWN"}, "door_enginehood": {}}}
+	v.SetDoorLocks(true)
+	if locked, known := v.LockState(); !locked || !known {
+		t.Errorf("locked=%v known=%v", locked, known)
+	}
+	if lock := v.Doors["door_enginehood"].Lock; lock != "" {
+		t.Errorf("the hood got a lock state: %q", lock)
+	}
+}
+
 // TestGetClimateQuickPresets_Success tests the retrieval of quick climate presets.
 func TestGetClimatePresets_Success(t *testing.T) {
 	handler := func(w http.ResponseWriter, r *http.Request) {
