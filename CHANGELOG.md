@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-26
+
+### Added
+
+- `Client.ContactMethods()` and `Client.RequestAuthCodeVia()`: verification codes
+  can be sent by text message too, and to addresses that `RequestAuthCode` does
+  not recognize.
+- `Client.PINRejected()`: whether remote commands are blocked by a rejected PIN.
+
 ## [2.1.1] - 2026-12-26
 
 ### Fixed

@@ -126,8 +126,10 @@ Keep the same `deviceid` between runs: MySubaru asks for a verification code for
 If `Authenticate` returns `needs2FA`, register the device once:
 
 ```go
-// The email address must be one of the account's contact methods.
-if err := client.RequestAuthCode(ctx, "your-email@example.com"); err != nil {
+// For example {"userName": "j**e@example.com", "phone": "***-***-1234"}
+fmt.Println(client.ContactMethods())
+
+if err := client.RequestAuthCodeVia(ctx, "userName"); err != nil {
     log.Fatal(err)
 }
 
@@ -252,11 +254,14 @@ If no `Metrics` is provided, a no-op recorder is used.
 | Method | Description |
 |--------|-------------|
 | `Authenticate(ctx) (ok bool, needs2FA bool, err error)` | Authenticates with MySubaru |
-| `RequestAuthCode(ctx, email string) error` | Requests a 2FA verification code to be sent |
+| `ContactMethods() map[string]string` | Where a 2FA verification code can be sent, by method |
+| `RequestAuthCodeVia(ctx, method string) error` | Requests a 2FA verification code with one of these methods |
+| `RequestAuthCode(ctx, email string) error` | Requests a 2FA verification code by email |
 | `SubmitAuthCode(ctx, code string, permanent bool) error` | Submits the 2FA verification code |
 | `GetAppStatus(ctx) (bool, error)` | Checks the API availability / maintenance gate (no auth required) |
 | `Logout(ctx) error` | Invalidates the session on the backend and clears local auth state |
 | `UpdatePIN(pin string) error` | Replaces the PIN and allows commands again after a rejected PIN |
+| `PINRejected() bool` | Whether commands are blocked because MySubaru rejected the PIN |
 
 A login that MySubaru rejects is not sent again for an hour, so that the account doesn't get locked. Expired sessions are renewed automatically.
 

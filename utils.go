@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"net/mail"
-	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -169,27 +168,6 @@ func emailMasking(email string) (string, error) {
 	})
 
 	return replacedString + "@" + domain, nil
-}
-
-// containsValueInStruct checks if any string field in the given struct 's' contains the specified 'search' substring (case-insensitive).
-// It returns true if at least one string field contains the substring, and false otherwise.
-// If 's' is not a struct, it returns false.
-func containsValueInStruct(s any, search string) bool {
-	val := reflect.ValueOf(s)
-	if val.Kind() != reflect.Struct {
-		return false // Not a struct
-	}
-
-	for i := 0; i < val.NumField(); i++ {
-		field := val.Field(i)
-		if field.Kind() == reflect.String {
-			if strings.Contains(strings.ToLower(field.String()), strings.ToLower(search)) {
-				return true
-			}
-		}
-	}
-
-	return false
 }
 
 // Input validation functions
