@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -369,6 +370,9 @@ func TestRejectedPINBlocksCommands(t *testing.T) {
 		t.Errorf("rejected PIN was sent %d times, want 1", got)
 	}
 
+	if !c.PINRejected() {
+		t.Error("PINRejected() = false after a rejected PIN")
+	}
 	if err := c.UpdatePIN("4321"); err != nil {
 		t.Fatal(err)
 	}
@@ -773,5 +777,43 @@ func TestPresetsOfAllFormatsAreLoaded(t *testing.T) {
 		if _, ok := v.ClimateProfiles[name]; !ok {
 			t.Errorf("preset %s is missing, got %v", name, slices.Collect(maps.Keys(v.ClimateProfiles)))
 		}
+	}
+}
+
+func TestRequestAuthCodeVia(t *testing.T) {
+	f, c := newFakeClient(t, 1)
+	var sent []string
+	f.setOverride(func(w http.ResponseWriter, r *http.Request, path string) bool {
+		switch path {
+		case apiURLs["API_LOGIN"]:
+			writeData(w, "sessionData", map[string]any{"deviceRegistered": false})
+		case apiURLs["API_2FA_CONTACT"]:
+			writeData(w, "dataMap", map[string]any{"userName": "my_*********@example.com", "phone": "***-***-1234", "email": nil})
+		case apiURLs["API_2FA_SEND_VERIFICATION"]:
+			sent = append(sent, r.FormValue("contactMethod"))
+			writeData(w, "", nil)
+		default:
+			return false
+		}
+		return true
+	})
+	if got := c.ContactMethods(); len(got) != 0 {
+		t.Errorf("ContactMethods() before the login = %v", got)
+	}
+	if _, needs2FA, err := c.Authenticate(context.Background()); !needs2FA {
+		t.Fatalf("needs2FA = false, err = %v", err)
+	}
+	want := map[string]string{"userName": "my_*********@example.com", "phone": "***-***-1234"}
+	if got := c.ContactMethods(); !reflect.DeepEqual(got, want) {
+		t.Errorf("ContactMethods() = %v, want %v", got, want)
+	}
+	if err := c.RequestAuthCodeVia(context.Background(), "phone"); err != nil {
+		t.Error(err)
+	}
+	if err := c.RequestAuthCodeVia(context.Background(), "fax"); err == nil {
+		t.Error("unknown method was accepted")
+	}
+	if !reflect.DeepEqual(sent, []string{"phone"}) {
+		t.Errorf("codes requested via %v, want only phone", sent)
 	}
 }

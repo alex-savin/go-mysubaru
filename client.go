@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -50,9 +51,9 @@ type Client struct {
 	// goroutines while pollers/commands read it. It is a leaf lock: no other lock
 	// is acquired while it is held.
 	stateMu        sync.RWMutex
-	contactMethods dataMap // List of contact methods for 2FA
-	currentVin     string  // default vehicle (first on the account)
-	selectedVin    string  // vehicle selected in the backend session; "" = unknown
+	contactMethods map[string]string // where 2FA codes can be sent, masked
+	currentVin     string            // default vehicle (first on the account)
+	selectedVin    string            // vehicle selected in the backend session; "" = unknown
 	listOfVins     []string
 	// loginBlockedErr is returned instead of logging in until loginBlockedUntil,
 	// after the backend rejected the credentials.
@@ -145,6 +146,12 @@ func (c *Client) UpdatePIN(pin string) error {
 	return nil
 }
 
+// PINRejected reports whether remote commands are blocked because MySubaru
+// rejected the PIN. UpdatePIN lifts the block.
+func (c *Client) PINRejected() bool {
+	return c.pinRejected.Load()
+}
+
 func (c *Client) getVins() []string {
 	c.stateMu.RLock()
 	defer c.stateMu.RUnlock()
@@ -169,13 +176,17 @@ func (c *Client) setVins(vins []string) string {
 	return ""
 }
 
-func (c *Client) getContactMethodsData() dataMap {
+// ContactMethods returns where MySubaru can send a verification code, for example
+// {"userName": "j**e@example.com", "phone": "***-***-1234"}. The keys are the
+// methods for RequestAuthCodeVia. It is empty unless Authenticate reported that
+// 2FA is needed.
+func (c *Client) ContactMethods() map[string]string {
 	c.stateMu.RLock()
 	defer c.stateMu.RUnlock()
-	return c.contactMethods
+	return maps.Clone(c.contactMethods)
 }
 
-func (c *Client) setContactMethodsData(dm dataMap) {
+func (c *Client) setContactMethods(dm map[string]string) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	c.contactMethods = dm
@@ -314,7 +325,24 @@ func (c *Client) GetVehicleByVin(ctx context.Context, vin string) (*Vehicle, err
 	return nil, errors.New("vin code is not in the list of the available vin codes")
 }
 
+// RequestAuthCodeVia requests a verification code for two-factor authentication
+// (2FA), sent with one of the ContactMethods.
+func (c *Client) RequestAuthCodeVia(ctx context.Context, method string) error {
+	if _, ok := c.ContactMethods()[method]; !ok {
+		return fmt.Errorf("unknown contact method: %q", method)
+	}
+	params := map[string]string{
+		"contactMethod":      method,
+		"languagePreference": "EN"}
+	reqURL := MOBILE_API_VERSION + apiURLs["API_2FA_SEND_VERIFICATION"]
+	if _, err := c.executeOnce(ctx, apiRequest{method: POST, url: reqURL, params: params}); err != nil {
+		return fmt.Errorf("error while requesting a verification code: %w", err)
+	}
+	return nil
+}
+
 // RequestAuthCode requests an authentication code for two-factor authentication (2FA).
+// It only works for an email address. RequestAuthCodeVia works for all methods.
 // (?!^).(?=.*@)
 // (?!^): This is a negative lookbehind assertion. It ensures that the matched character is not at the beginning of the string.
 // .: This matches any single character (except newline, by default).
@@ -326,7 +354,11 @@ func (c *Client) RequestAuthCode(ctx context.Context, email string) error {
 		return fmt.Errorf("error while hiding email: %w", err)
 	}
 
-	if !containsValueInStruct(c.getContactMethodsData(), email) {
+	known := false
+	for _, address := range c.ContactMethods() {
+		known = known || strings.Contains(strings.ToLower(address), strings.ToLower(email))
+	}
+	if !known {
 		c.logger.Error("email is not in the list of contact methods", "request", "RequestAuthCode", "email", email)
 		return errors.New("email is not in the list of contact methods: " + email)
 	}
@@ -402,14 +434,20 @@ func (c *Client) getContactMethods(ctx context.Context) error {
 	}
 	c.logger.Debug("http request output", "request", "getContactMethods", "body", resp)
 
-	var dm dataMap
-	err = json.Unmarshal(resp.Data, &dm)
+	var data map[string]any
+	err = json.Unmarshal(resp.Data, &data)
 	if err != nil {
 		c.logger.Error("error while parsing json", "request", "getContactMethods", "error", err.Error())
 		return fmt.Errorf("error while parsing contact methods response: %w", err)
 	}
-	c.setContactMethodsData(dm)
-	c.logger.Debug("contact methods successfully retrieved", "request", "getContactMethods", "methods", dm)
+	methods := make(map[string]string)
+	for method, address := range data {
+		if s, ok := address.(string); ok && s != "" {
+			methods[method] = s
+		}
+	}
+	c.setContactMethods(methods)
+	c.logger.Debug("contact methods successfully retrieved", "request", "getContactMethods", "methods", methods)
 
 	return nil
 }

@@ -412,13 +412,6 @@ type SessionCustomer struct {
 	PrimaryPersonalCountry string `json:"primaryPersonalCountry"`
 }
 
-// DataMap .
-// "dataName": "dataMap"
-type dataMap struct {
-	Username string `json:"userName"`
-	Email    string `json:"email"`
-}
-
 // SessionData .
 // "dataName": "sessionData"
 type SessionData struct {
