@@ -2,6 +2,8 @@ package mysubaru
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -133,6 +135,47 @@ func TestStartEngineWithFixtures(t *testing.T) {
 }
 
 // TestStopEngineWithFixtures tests engine stop using fixtures
+// The requested run time wins over the one of the climate profile.
+func TestStartEngineRunTime(t *testing.T) {
+	const startPath = "/service/g2/engineStart/execute.json"
+	f, _, vehicles := newFakeVehicles(t, 1)
+	v := vehicles[0]
+	var body map[string]string
+	f.setOverride(func(w http.ResponseWriter, r *http.Request, path string) bool {
+		if path != startPath {
+			return false
+		}
+		body = nil
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		writeError(w, "test")
+		return true
+	})
+	v.ClimateProfiles = map[string]ClimateProfile{"short": {Name: "Short", RunTimeMinutes: 5, ClimateZoneFrontTemp: 80}}
+	for _, tt := range []struct {
+		profile string
+		run     int
+		want    string
+	}{
+		{"", 0, "10"},
+		{"", 1, "1"},
+		{"short", 0, "5"},
+		{"short", 10, "10"},
+	} {
+		states, err := v.EngineStartWithProfile(context.Background(), tt.run, 0, false, tt.profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range states { // until the command has ended
+		}
+		if got := body["runTimeMinutes"]; got != tt.want {
+			t.Errorf("profile %q, run %d: runTimeMinutes = %q, want %q", tt.profile, tt.run, got, tt.want)
+		}
+		if tt.profile != "" && body["climateZoneFrontTemp"] != "80" {
+			t.Errorf("profile %q, run %d: the profile was not used: %v", tt.profile, tt.run, body)
+		}
+	}
+}
+
 func TestStopEngineWithFixtures(t *testing.T) {
 	fixtures := map[string]string{
 		apiURLs["API_LOGIN"]:             "login_single_car.json",

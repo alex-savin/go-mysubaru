@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-28
+
+### Changed
+
+- `Vehicle.EngineStartWithProfile()` runs the engine for the requested time. The
+  time of the climate profile used to replace it.
+- A run time of 0 means the time of the climate profile, or 10 minutes without one.
+
 ## [2.2.1] - 2026-12-26
 
 ### Fixed

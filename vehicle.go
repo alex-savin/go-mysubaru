@@ -337,6 +337,9 @@ func (v *Vehicle) EngineStart(ctx context.Context, run, delay int, horn bool) (c
 
 // EngineStartWithProfile starts the engine using either a selected climate profile or defaults.
 // If profileName matches an entry in ClimateProfiles, its values override defaults.
+//
+// run is how long the engine runs: 1, 5 or 10 minutes, or 0 for the time of the
+// profile (10 minutes without a profile).
 func (v *Vehicle) EngineStartWithProfile(ctx context.Context, run, delay int, horn bool, profileName string) (chan string, error) {
 	// Validate run time parameter
 	validRunTimes := []int{0, 1, 5, 10}
@@ -369,7 +372,7 @@ func (v *Vehicle) EngineStartWithProfile(ctx context.Context, run, delay int, ho
 		"heatedRearWindowActive":    "false",
 		"outerAirCirculation":       DefaultCirculation,
 		"airConditionOn":            "true",
-		"runTimeMinutes":            strconv.Itoa(run),
+		"runTimeMinutes":            DefaultRunTime,
 		"startConfiguration":        startConfig,
 	}
 
@@ -381,6 +384,9 @@ func (v *Vehicle) EngineStartWithProfile(ctx context.Context, run, delay int, ho
 		if ok {
 			applyClimateProfile(params, cp)
 		}
+	}
+	if run > 0 {
+		params["runTimeMinutes"] = strconv.Itoa(run)
 	}
 
 	reqUrl := MOBILE_API_VERSION + apiURLs["API_G2_REMOTE_ENGINE_START"]
